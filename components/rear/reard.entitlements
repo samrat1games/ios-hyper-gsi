@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- the Clock app's timers: mobiletimerd answers clients that hold this, as the Clock app and SpringBoard do
+	     (src/reard.m timer_ask). (2026-11-16 19:00: com.apple.mobiletimerd, without .private, was the wrong one:
+	     "connection to service named com.apple.MobileTimer.timerserver" at every request) -->
+	<key>com.apple.private.mobiletimerd</key>
+	<true/>
+	<!-- (iOS 27, 2026-11-24) the music screen: mediaremoted 27 gives a client now-playing read access (its client
+	     entitlement bit 0x200) only when it holds com.apple.mediaremote.now-playing-read-access, or its bundle id begins
+	     "com.apple.", or the device has no third-party apps (-[currentSettings supportsNativeThirdPartyApps] NO);
+	     full-now-playing-read-access sets 0x600 (also for other players' info). mediaremoted @0x10019f440..0x10019f4ac;
+	     refusal string "Client: %@ is not entitled for NowPlaying access for: %@". 16.5 had no such check. -->
+	<key>com.apple.mediaremote.now-playing-read-access</key>
+	<true/>
+	<key>com.apple.mediaremote.full-now-playing-read-access</key>
+	<true/>
+	<!-- (2026-12-06) taps and swipes on the rear screen: play/pause, next, previous (MRMediaRemoteSendCommand). mediaremoted
+	     checks com.apple.mediaremote.send-commands ("Client <%@> missing entitlement needed to send command <%@> to arbitrary
+	     apps. Sending to NowPlayingApp instead") -->
+	<key>com.apple.mediaremote.send-commands</key>
+	<true/>
+</dict>
+</plist>

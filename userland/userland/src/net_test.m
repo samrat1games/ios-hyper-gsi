@@ -1,0 +1,1227 @@
+/*
+ * net_test: bring the network interface up the way Darwin itself would, and see whether Darwin can
+ * use it. Each step is one layer of what a stock application needs:
+ *
+ * usage: net_test STEP...
+ *   show                  the interfaces and their addresses, as the kernel has them
+ *   store [PATTERN]       what configd has in its dynamic store (default: everything under
+ *                         State:/Network and Setup:/Network)
+ *   dhcp IF               ask configd's IPConfiguration plugin to configure IF by DHCP
+ *   waitaddr IF SECONDS   wait until IF has an IPv4 address
+ *   resolve NAME          getaddrinfo(): the question goes to mDNSResponder, which asks the
+ *                         servers configd has told it about
+ *   tcp HOST PORT         connect a socket, send an HTTP request, show the first line of the answer
+ *   fetch URL             the same through CFNetwork (NSURLSession): for https this is TLS, the
+ *                         system's trust store and trustd as well. The status, the length, an HTML
+ *                         title if there is one, and the answer's own "x-" headers -- where Apple's
+ *                         services say what they decided (X-Set-Apple-Store-Front; rc.jobs.store)
+ *   reach NAME            what SCNetworkReachability says: the question applications ask first
+ *   nwpath SECONDS        what Network.framework says about the path, and again on every change
+ *   wait SECONDS
+ *   name                  (11-26) the phone's name, if it has none: "iPhone" as configd's ComputerName, HostName and
+ *                         LocalHostName. bluetoothd announces SCDynamicStoreCopyComputerName (without one: "localhost", what
+ *                         the other phone showed) and Settings showed "(null)". A name already set (Settings > General >
+ *                         About > Name, kept by configd in /private/var/preferences/SystemConfiguration/preferences.plist)
+ *                         is never touched: the name is read from that file (not from configd's dynamic store, whose
+ *                         ComputerName iOS 27's configd gives only to holders of an entitlement we do not have), and
+ *                         "iPhone" is written only when the file has none -- under configd's preferences lock, checked
+ *                         again there. Anything that cannot be read: nothing is written. The name is never printed.
+ *                         A name without a HostName gets one made of it (host_name): no "localhost" fallback left.
+ *   wifi                  what the job com.hakios.wifi runs in every image: if the kernel was
+ *                         started with wifi=1 (or nw=1, popsicle's radio), wait for the radio's interface (en0) to appear,
+ *                         and ask for it to be configured by DHCP ("dhcp en0") only if configd
+ *                         has no network service of its own for it; else nothing
+ *   watch SECONDS         for so long, say when configd's store changes what tells an interface's
+ *                         state: State:/Network/Service/.../IPv4, State:/Network/Interface/en0/...,
+ *                         State:/Network/Global/IPv4 (the key, whether it is there, the names in it;
+ *                         no addresses)
+ *   announce IF SECONDS   for ever: every SECONDS, an ARP announcement of IF's IPv4 address (a request
+ *                         for its own address, to everybody), through /dev/bpf. A computer that has
+ *                         asked for the phone's address and heard nothing takes the answer from it
+ *                         (Linux keeps what an ARP from an address says if it was asking for that
+ *                         address). For networks whose access point does not pass what others send to
+ *                         everybody on to the phone -- a router that keeps its 2.4 GHz clients'
+ *                         broadcasts from its 5 GHz ones -- where "ssh" from such a computer says "no
+ *                         route to host" although the phone is there. It is also something the phone
+ *                         sends now and then, for an access point that sends idle stations away.
+ *   wrongjoin             ask the radio to join the network it is on with a passphrase that is
+ *                         wrong on purpose, through the request wifid uses (Apple80211's
+ *                         ASSOCIATE), and say what the kernel answers: Apple80211's result number
+ *                         (21: a wrong passphrase) and how long it took. The network's name is
+ *                         the kernel's (its SSID request) and is not printed.
+ *
+ * The interface QEMU's network gives (en0, bsd/dev/board/net.c) has no IOKit object behind it,
+ * and configd makes its network services out of those. (The phone's radio has one now:
+ * iokit/Kernel/BoardWLAN.cpp, and configd makes a "Wi-Fi" service of it by itself.) But the
+ * plugin that does the configuring keeps its own list
+ * of interfaces, straight from the kernel, and has a Mach interface of its own, the one the
+ * "ipconfig" command of macOS uses ("ipconfig set en0 DHCP"; the command itself is not part of
+ * Darwin). "dhcp" is one of its calls: the plugin makes a service for the interface that exists in
+ * no preferences file, runs DHCP, and publishes what it learns; the rest of configd then treats
+ * it like any other service.
+ * (Not "ipconfig set", the first call one thinks of: the service that one makes is gone at
+ * configd's next look at its configuration, half a second later at boot, and the protocol is
+ * detached from the interface again. "ipconfig setservice" makes one that stays.)
+ */
+#import <Foundation/Foundation.h>
+#include <SystemConfiguration/SCNetworkReachability.h>
+#include <Network/Network.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <ifaddrs.h>
+#include <mach/mach.h>
+#include <mach/notify.h>
+#include <sys/sysctl.h>
+#include <mach/mach_time.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* not in the Darwin SDK's headers (net/bpf.h): two requests of the packet filter's */
+#define BIOCSETIF       _IOW('B', 108, struct ifreq)
+#define BIOCSHDRCMPLT   _IOW('B', 117, unsigned int)
+
+/* not in the Darwin SDK's headers, in the libraries all the same */
+extern mach_port_t bootstrap_port;
+extern kern_return_t bootstrap_look_up(mach_port_t bootstrap, const char *name, mach_port_t *service);
+typedef const struct __SCDynamicStore *SCDynamicStoreRef;
+extern SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef allocator, CFStringRef name, void *callout, void *context);
+extern CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef pattern);
+extern CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef key);
+extern Boolean SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFPropertyListRef value);   /* (12-08 rank1) */
+extern const char *SCErrorString(int status);
+extern Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns);
+extern CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef allocator, SCDynamicStoreRef store, CFIndex order);
+extern CFStringRef SCDynamicStoreCopyComputerName(SCDynamicStoreRef store, CFStringEncoding *encoding);
+typedef const struct __SCPreferences *SCPreferencesRef;
+extern SCPreferencesRef SCPreferencesCreate(CFAllocatorRef allocator, CFStringRef name, CFStringRef prefsID);
+extern Boolean SCPreferencesLock(SCPreferencesRef prefs, Boolean wait);
+extern Boolean SCPreferencesUnlock(SCPreferencesRef prefs);
+extern Boolean SCPreferencesCommitChanges(SCPreferencesRef prefs);
+extern Boolean SCPreferencesApplyChanges(SCPreferencesRef prefs);
+extern Boolean SCPreferencesSetComputerName(SCPreferencesRef prefs, CFStringRef name, CFStringEncoding encoding);
+extern Boolean SCPreferencesSetLocalHostName(SCPreferencesRef prefs, CFStringRef name);
+extern Boolean SCPreferencesSetHostName(SCPreferencesRef prefs, CFStringRef name);
+extern CFPropertyListRef SCPreferencesPathGetValue(SCPreferencesRef prefs, CFStringRef path);
+extern int SCError(void);
+
+static double
+seconds(void)
+{
+	static mach_timebase_info_data_t base;
+
+	if (base.denom == 0) {
+		mach_timebase_info(&base);
+	}
+	return (double)mach_absolute_time() * base.numer / base.denom / 1e9;
+}
+
+/* ---- show ------------------------------------------------------------------------------------------ */
+
+static bool
+show(const char *only, bool quiet)
+{
+	struct ifaddrs *list, *a;
+	bool has_ipv4 = false;
+	char text[64];
+
+	if (getifaddrs(&list) != 0) {
+		perror("net_test: getifaddrs");
+		return false;
+	}
+	for (a = list; a != NULL; a = a->ifa_next) {
+		if (a->ifa_addr == NULL || (only != NULL && strcmp(a->ifa_name, only) != 0)) {
+			continue;
+		}
+		if (a->ifa_addr->sa_family == AF_LINK) {
+			struct sockaddr_dl *dl = (struct sockaddr_dl *)a->ifa_addr;
+			const unsigned char *m = (const unsigned char *)LLADDR(dl);
+
+			if (quiet) {
+				continue;
+			}
+			printf("net_test: %s: flags %#x%s%s, type %#x", a->ifa_name, a->ifa_flags, (a->ifa_flags & IFF_UP) ? " up" : "",
+			    (a->ifa_flags & IFF_RUNNING) ? " running" : "", dl->sdl_type);
+			if (dl->sdl_alen == 6) {
+				printf(", address %02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+			}
+			printf("\n");
+		} else if (a->ifa_addr->sa_family == AF_INET) {
+			struct sockaddr_in *in = (struct sockaddr_in *)a->ifa_addr, *mask = (struct sockaddr_in *)a->ifa_netmask;
+
+			has_ipv4 = true;
+			if (!quiet) {
+				printf("net_test: %s: inet %s", a->ifa_name, inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text)));
+				printf(" netmask %s\n", mask ? inet_ntop(AF_INET, &mask->sin_addr, text, sizeof(text)) : "?");
+			}
+		} else if (a->ifa_addr->sa_family == AF_INET6 && !quiet) {
+			struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)a->ifa_addr;
+
+			printf("net_test: %s: inet6 %s\n", a->ifa_name, inet_ntop(AF_INET6, &in6->sin6_addr, text, sizeof(text)));
+		}
+	}
+	freeifaddrs(list);
+	return has_ipv4;
+}
+
+/* ---- store ----------------------------------------------------------------------------------------- */
+
+static void
+store(const char *pattern)
+{
+	SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
+	NSString *wanted = pattern ? @(pattern) : @"(State|Setup):/Network/.*";
+	NSArray *keys;
+
+	if (session == NULL) {
+		printf("net_test: store: no session with configd\n");
+		return;
+	}
+	keys = CFBridgingRelease(SCDynamicStoreCopyKeyList(session, (__bridge CFStringRef)wanted));
+	printf("net_test: store: %lu keys match %s\n", (unsigned long)keys.count, wanted.UTF8String);
+	for (NSString *key in [keys sortedArrayUsingSelector:@selector(compare:)]) {
+		id value = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)key));
+		NSString *text = [[[value description] componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+		    componentsJoinedByString:@" "];
+
+		while ([text containsString:@"  "]) {
+			text = [text stringByReplacingOccurrencesOfString:@"  " withString:@" "];
+		}
+		printf("net_test:   %s = %s\n", key.UTF8String, text.length > 400 ? [text substringToIndex:400].UTF8String : text.UTF8String);
+	}
+	CFRelease(session);
+}
+
+/* ---- dhcp ------------------------------------------------------------------------------------------ */
+
+/*
+ * The one call of the plugin's interface that is needed, written out by hand (bootp's
+ * ipconfig.defs, subsystem 20000, the twelfth routine):
+ *   routine ipconfig_set_service(server; name : array[16] of char; method_data : ^array[] of byte;
+ *                                out serviceID : array[128] of char; out status : int)
+ * method_data is a property list, { ConfigMethod = DHCP }, sent out of line. Only root may ask.
+ */
+#pragma pack(push, 4)
+struct set_request {
+	mach_msg_header_t head;
+	mach_msg_body_t body;
+	mach_msg_ool_descriptor_t method;
+	NDR_record_t ndr;
+	char name[16];
+	mach_msg_type_number_t method_length;
+};
+struct set_reply {
+	mach_msg_header_t head;
+	NDR_record_t ndr;
+	kern_return_t result;
+	char service[128];
+	int status;
+	mach_msg_max_trailer_t trailer;
+};
+#pragma pack(pop)
+
+/* (11-26) the send right to configd's IPConfiguration of the last dhcp() (kept, not given back: net_test cell watches it die) */
+static mach_port_t dhcp_server = MACH_PORT_NULL;
+
+/*
+ * (12-08 rank1) mobile data's service ranked "Last": Wi-Fi first whenever it is joined. en1 has no IOKit object and no
+ * preferences entry, so configd's IPMonitor had no reason to put Wi-Fi before it -- Wi-Fi never became the primary
+ * interface: a grey Wi-Fi icon, and 60 s after every join wifid's __WiFiDeviceManagerPrimaryTimeoutCallback ("failed to
+ * become primary interface") left the network and joined it again, for ever (kernel leave1 backtrace, 12-08 15:40).
+ * "Last" still makes mobile data the primary one when nothing else is there. The rank goes into the service's dynamic
+ * State: entity, where IPMonitor reads a service's PrimaryRank as well as from its Setup: one.
+ */
+static void
+rank_last(const char *service_id)
+{
+	SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
+	NSString *key = [NSString stringWithFormat:@"State:/Network/Service/%s/Service", service_id];
+	NSMutableDictionary *value;
+	CFPropertyListRef old;
+	Boolean ok;
+
+	if (store == NULL) {
+		printf("net_test: rank: no dynamic store: %s\n", SCErrorString(SCError()));
+		return;
+	}
+	old = SCDynamicStoreCopyValue(store, (__bridge CFStringRef)key);
+	value = old != NULL && CFGetTypeID(old) == CFDictionaryGetTypeID() ?
+	    [(__bridge NSDictionary *)old mutableCopy] : [NSMutableDictionary dictionary];
+	if (old != NULL) {
+		CFRelease(old);
+	}
+	value[@"PrimaryRank"] = @"Last";        /* (kSCPropNetServicePrimaryRank = kSCValNetServicePrimaryRankLast) */
+	ok = SCDynamicStoreSetValue(store, (__bridge CFStringRef)key, (__bridge CFDictionaryRef)value);
+	printf("net_test: rank: mobile data's service %s ranked Last (Wi-Fi first): %s\n", service_id,
+	    ok ? "done" : SCErrorString(SCError()));
+	CFRelease(store);
+}
+
+static void
+dhcp(const char *interface)
+{
+	static const char *const statuses[] = { "done", "permission denied", "no such interface", "invalid parameter",
+		                                "invalid operation", "allocation failed", "internal error", "not supported" };
+	NSData *method = [NSPropertyListSerialization dataWithPropertyList:@{ @"ConfigMethod": @"DHCP" }
+	    format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+	mach_port_t server = MACH_PORT_NULL, reply_port = mig_get_reply_port();
+	union {
+		struct set_request request;
+		struct set_reply reply;
+	} message;
+	kern_return_t result;
+
+	result = bootstrap_look_up(bootstrap_port, "com.apple.network.IPConfiguration", &server);
+	if (result != KERN_SUCCESS) {
+		printf("net_test: dhcp: configd's IPConfiguration is not there: %#x\n", result);
+		return;
+	}
+	dhcp_server = server;
+	memset(&message, 0, sizeof(message));
+	message.request.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+	message.request.head.msgh_size = sizeof(message.request);
+	message.request.head.msgh_remote_port = server;
+	message.request.head.msgh_local_port = reply_port;
+	message.request.head.msgh_id = 20011;
+	message.request.body.msgh_descriptor_count = 1;
+	message.request.method.address = (void *)method.bytes;
+	message.request.method.size = (mach_msg_size_t)method.length;
+	message.request.method.deallocate = FALSE;
+	message.request.method.copy = MACH_MSG_VIRTUAL_COPY;
+	message.request.method.type = MACH_MSG_OOL_DESCRIPTOR;
+	message.request.ndr = NDR_record;
+	strlcpy(message.request.name, interface, sizeof(message.request.name));
+	message.request.method_length = (mach_msg_type_number_t)method.length;
+	result = mach_msg(&message.request.head, MACH_SEND_MSG | MACH_RCV_MSG, sizeof(message.request), sizeof(message), reply_port,
+	    MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+	if (result != KERN_SUCCESS) {
+		printf("net_test: dhcp: the message did not go through: %#x\n", result);
+	} else if (message.reply.result != KERN_SUCCESS) {
+		printf("net_test: dhcp: IPConfiguration does not take the message: %d\n", message.reply.result);
+	} else {
+		int status = message.reply.status;
+
+		message.reply.service[sizeof(message.reply.service) - 1] = 0;
+		printf("net_test: dhcp: IPConfiguration says of \"setservice %s DHCP\": %d (%s), service %s\n", interface, status,
+		    status >= 0 && status < 8 ? statuses[status] : "?", message.reply.service);
+		if (status == 0 && strcmp(interface, "en1") == 0 && message.reply.service[0] != 0) {
+			rank_last(message.reply.service);
+		}
+	}
+}
+
+/* ---- resolve, tcp ---------------------------------------------------------------------------------- */
+
+static bool
+resolve(const char *name, char *first, size_t size)
+{
+	struct addrinfo hints = { .ai_socktype = SOCK_STREAM }, *list = NULL, *a;
+	double start = seconds();
+	int error = getaddrinfo(name, NULL, &hints, &list);
+	char text[64];
+
+	if (error != 0) {
+		printf("net_test: resolve %s: %s (after %.2f s)\n", name, gai_strerror(error), seconds() - start);
+		return false;
+	}
+	printf("net_test: resolve %s, %.2f s:", name, seconds() - start);
+	for (a = list; a != NULL; a = a->ai_next) {
+		void *address = a->ai_family == AF_INET ? (void *)&((struct sockaddr_in *)a->ai_addr)->sin_addr :
+		    (void *)&((struct sockaddr_in6 *)a->ai_addr)->sin6_addr;
+
+		printf(" %s", inet_ntop(a->ai_family, address, text, sizeof(text)));
+		if (a->ai_family == AF_INET && first != NULL && first[0] == 0) {
+			strlcpy(first, text, size);
+		}
+	}
+	printf("\n");
+	freeaddrinfo(list);
+	return true;
+}
+
+static void
+tcp(const char *host, const char *port)
+{
+	struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *list = NULL;
+	char request[256], answer[2048], *end;
+	double start = seconds();
+	ssize_t n, total = 0;
+	int s, error;
+
+	error = getaddrinfo(host, port, &hints, &list);
+	if (error != 0) {
+		printf("net_test: tcp %s: %s\n", host, gai_strerror(error));
+		return;
+	}
+	s = socket(AF_INET, SOCK_STREAM, 0);
+	if (s < 0 || connect(s, list->ai_addr, list->ai_addrlen) != 0) {
+		printf("net_test: tcp %s port %s: %s (after %.2f s)\n", host, port, strerror(errno), seconds() - start);
+		freeaddrinfo(list);
+		return;
+	}
+	printf("net_test: tcp %s port %s: connected in %.2f s\n", host, port, seconds() - start);
+	snprintf(request, sizeof(request), "GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: net_test\r\n\r\n", host);
+	write(s, request, strlen(request));
+	answer[0] = 0;
+	while ((n = read(s, total == 0 ? answer : request, total == 0 ? sizeof(answer) - 1 : sizeof(request))) > 0) {
+		if (total == 0) {
+			answer[n] = 0;
+		}
+		total += n;
+	}
+	if ((end = strpbrk(answer, "\r\n")) != NULL) {
+		*end = 0;
+	}
+	printf("net_test: tcp %s: %zd bytes in %.2f s, the answer begins \"%s\"\n", host, total, seconds() - start, answer);
+	close(s);
+	freeaddrinfo(list);
+}
+
+/* ---- fetch, reach ---------------------------------------------------------------------------------- */
+
+static void
+fetch(const char *address)
+{
+	NSURL *url = [NSURL URLWithString:@(address)];
+	NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	double start = seconds();
+
+	configuration.timeoutIntervalForRequest = 60;
+	[[[NSURLSession sessionWithConfiguration:configuration] dataTaskWithURL:url
+	    completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+		if (error != nil) {
+			printf("net_test: fetch %s: FAILED after %.2f s: %s (%s %ld)\n", address, seconds() - start,
+			    error.localizedDescription.UTF8String, error.domain.UTF8String, (long)error.code);
+		} else {
+			NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+			NSRange title = [text rangeOfString:@"<title>"], close = [text rangeOfString:@"</title>"];
+
+			NSDictionary *headers = [(NSHTTPURLResponse *)response allHeaderFields];
+
+			printf("net_test: fetch %s: status %ld, %lu bytes in %.2f s", address,
+			    (long)((NSHTTPURLResponse *)response).statusCode, (unsigned long)data.length, seconds() - start);
+			if (title.location != NSNotFound && close.location != NSNotFound && close.location > title.location) {
+				printf(", title \"%s\"", [text substringWithRange:NSMakeRange(NSMaxRange(title),
+				    close.location - NSMaxRange(title))].UTF8String);
+			}
+			printf("\n");
+			/* The answer's own "x-" headers, which are where Apple's services say what they decided: a bag
+			   request made with no storefront comes back with X-Set-Apple-Store-Front, and that header is
+			   the whole question for the App Store (see rc.jobs.store). Nothing else is printed: a header
+			   of ours could carry a token. */
+			for (NSString *name in headers) {
+				if ([name rangeOfString:@"x-" options:NSCaseInsensitiveSearch | NSAnchoredSearch].location == 0) {
+					printf("net_test: fetch %s: %s: %.200s\n", address, name.UTF8String,
+					    [headers[name] description].UTF8String);
+				}
+			}
+		}
+		dispatch_semaphore_signal(done);
+	}] resume];
+	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC)) != 0) {
+		printf("net_test: fetch %s: no answer and no error in 90 s\n", address);
+	}
+}
+
+static void
+reach(const char *name)
+{
+	SCNetworkReachabilityRef target = SCNetworkReachabilityCreateWithName(NULL, name);
+	SCNetworkReachabilityFlags flags = 0;
+
+	if (target == NULL || !SCNetworkReachabilityGetFlags(target, &flags)) {
+		printf("net_test: reach %s: no answer\n", name);
+	} else {
+		printf("net_test: reach %s: flags %#x:%s%s%s%s\n", name, flags, (flags & kSCNetworkReachabilityFlagsReachable) ?
+		    " reachable" : " NOT reachable", (flags & kSCNetworkReachabilityFlagsConnectionRequired) ? ", connection required" : "",
+		    (flags & kSCNetworkReachabilityFlagsIsWWAN) ? ", cellular" : "",
+		    (flags & kSCNetworkReachabilityFlagsIsDirect) ? ", direct" : "");
+	}
+	if (target != NULL) {
+		CFRelease(target);
+	}
+}
+
+/*
+ * With wifi=1 among the kernel's arguments: wait for en0, and for configd's own network service for
+ * it ("Wi-Fi", made of the radio's IOKit objects, iokit/Kernel/BoardWLAN.cpp). That service runs
+ * DHCP by itself, and it has to be the one that does: wifid takes the interface for usable only
+ * when the address appears under a service whose settings name en0, and the service "dhcp en0"
+ * makes has none (Settings then shows a spinner where the tick belongs). Only a kernel without
+ * those IOKit objects gets the call.
+ */
+static void
+wifi(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	double start = seconds();
+	bool wanted = false, there = false;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
+		wanted |= strcmp(word, "wifi=1") == 0 || strcmp(word, "nw=1") == 0;     /* (nw=1: popsicle's radio) */
+	}
+	if (!wanted) {
+		return;
+	}
+	while (!(there = if_nametoindex("en0") != 0) && seconds() - start < 120) {
+		usleep(500000);
+	}
+	if (!there) {
+		printf("net_test: wifi: no en0 after %.0f s: the radio has not come up\n", seconds() - start);
+		return;
+	}
+	printf("net_test: wifi: en0 is there after %.1f s\n", seconds() - start);
+	for (;;) {
+		SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
+		NSArray *keys = session ? CFBridgingRelease(SCDynamicStoreCopyKeyList(session, CFSTR("Setup:/Network/Service/[^/]+/Interface"))) : nil;
+		bool configd_has_it = false;
+
+		for (NSString *key in keys) {
+			NSDictionary *interface = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)key));
+
+			configd_has_it |= [interface isKindOfClass:NSDictionary.class] && [interface[@"DeviceName"] isEqual:@"en0"];
+		}
+		if (session != NULL) {
+			CFRelease(session);
+		}
+		if (configd_has_it) {
+			printf("net_test: wifi: configd has a network service for en0 after %.1f s: it configures it itself\n", seconds() - start);
+			return;
+		}
+		if (seconds() - start > 30) {
+			break;
+		}
+		usleep(500000);
+	}
+	printf("net_test: wifi: configd has no network service for en0 (a kernel without its IOKit objects): DHCP asked for\n");
+	dhcp("en0");
+}
+
+/*
+ * (2026-11-14) mobile data: en1 is the modem's packets through the IPA (bsd/dev/hakios.cell.c), an interface with no IOKit
+ * object, so configd makes no service of it. With mpss=1 among the kernel's arguments: wait for en1 (it appears once the
+ * IPA's data path is up, ~20-60 s in), then ask IPConfiguration for DHCP on it -- the kernel answers with the data
+ * session's address, router and DNS as soon as the session is up, and configd then routes and resolves through it.
+ */
+static void
+cell(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	double start = seconds();
+	bool wanted = false, there = false;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
+		wanted |= strcmp(word, "mpss=1") == 0 || strcmp(word, "cell=1") == 0;
+	}
+	if (!wanted) {
+		return;
+	}
+	while (!(there = if_nametoindex("en1") != 0) && seconds() - start < 300) {
+		usleep(500000);
+	}
+	if (!there) {
+		printf("net_test: cell: no en1 after %.0f s: the IPA's data path has not come up\n", seconds() - start);
+		return;
+	}
+	printf("net_test: cell: en1 is there after %.1f s: DHCP asked for (the kernel answers once the data session is up)\n",
+	    seconds() - start);
+	dhcp("en1");
+	/*
+	 * (11-26) configd ended (jetsam's idle exit, 03:55:52) and with it en1's service: mobile data stopped for the rest of the run.
+	 * So: told when the port of configd's IPConfiguration dies (a dead-name notification), wait for the next configd (launchd
+	 * starts it again: KeepAlive, root26-darwin.sh), and ask it for en1 again. For the whole run; at most once every 5 s.
+	 */
+	mach_port_t notify = MACH_PORT_NULL;
+	if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &notify) != KERN_SUCCESS) {
+		return;
+	}
+	for (unsigned again = 1;; again++) {
+		mach_port_t previous = MACH_PORT_NULL;
+		struct {
+			mach_msg_header_t head;
+			char body[256];
+		} note;
+
+		if (dhcp_server == MACH_PORT_NULL || mach_port_request_notification(mach_task_self(), dhcp_server, MACH_NOTIFY_DEAD_NAME, 0,
+		    notify, MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous) != KERN_SUCCESS) {
+			printf("net_test: cell: configd's end cannot be watched: en1 is not set up again if it ends\n");
+			return;
+		}
+		if (previous != MACH_PORT_NULL) {
+			mach_port_deallocate(mach_task_self(), previous);
+		}
+		if (mach_msg(&note.head, MACH_RCV_MSG | MACH_RCV_LARGE, 0, sizeof(note), notify, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) !=
+		    KERN_SUCCESS) {
+			printf("net_test: cell: the watch on configd failed\n");
+			return;
+		}
+		mach_port_deallocate(mach_task_self(), dhcp_server);     /* the dead name */
+		dhcp_server = MACH_PORT_NULL;
+		printf("net_test: cell: configd ENDED (%u): en1 asked for again once it is back\n", again);
+		for (double since = seconds(); dhcp_server == MACH_PORT_NULL && seconds() - since < 600;) {
+			sleep(5);
+			if (if_nametoindex("en1") != 0) {
+				dhcp("en1");                                     /* (looks configd up again: launchd starts it if need be) */
+			}
+		}
+		if (dhcp_server == MACH_PORT_NULL) {
+			printf("net_test: cell: no configd for 10 min: en1 left as it is\n");
+			return;
+		}
+	}
+}
+
+/* ---- name ------------------------------------------------------------------------------------------- */
+
+#define DEFAULT_NAME CFSTR("iPhone")
+#define PREFS_FILE "/private/var/preferences/SystemConfiguration/preferences.plist"
+
+/*
+ * The name configd keeps on the flash (System/System/ComputerName of its preferences file), read as a file: 1 (and its
+ * length) if there is one, 0 if there is none (no file, or no ComputerName in it), -1 if that cannot be told (the file is
+ * there but cannot be read, or is not a property list). SCPreferences alone cannot tell the last case from the second: it
+ * takes a file it cannot read for an empty one.
+ */
+static int
+stored_name(CFIndex *length, const char **why)
+{
+	int fd = open(PREFS_FILE, O_RDONLY | O_CLOEXEC);
+	struct stat sb;
+
+	*length = 0;
+	if (fd < 0) {
+		*why = errno == ENOENT ? "no preferences file" : strerror(errno);
+		return errno == ENOENT ? 0 : -1;
+	}
+	if (fstat(fd, &sb) != 0 || sb.st_size <= 0 || sb.st_size > 16 * 1024 * 1024) {
+		close(fd);
+		*why = "the preferences file has no size that can be read";
+		return -1;
+	}
+	NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)sb.st_size];
+	ssize_t got = 0;
+	while (got < sb.st_size) {
+		ssize_t n = read(fd, (char *)data.mutableBytes + got, (size_t)(sb.st_size - got));
+		if (n <= 0) {
+			break;
+		}
+		got += n;
+	}
+	close(fd);
+	if (got != sb.st_size) {
+		*why = "the preferences file could not be read whole";
+		return -1;
+	}
+	id plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
+	if (![plist isKindOfClass:NSDictionary.class]) {
+		*why = "the preferences file is not a property list";
+		return -1;
+	}
+	id system = plist[@"System"];
+	if (system == nil) {
+		*why = "no System in the preferences";
+		return 0;
+	}
+	id inner = [system isKindOfClass:NSDictionary.class] ? system[@"System"] : @1;
+	if (inner == nil) {
+		*why = "no System/System in the preferences";
+		return 0;
+	}
+	id value = [inner isKindOfClass:NSDictionary.class] ? inner[@"ComputerName"] : @1;
+	if (value == nil || ([value isKindOfClass:NSString.class] && [value length] == 0)) {
+		*why = "no ComputerName in the preferences";
+		return 0;
+	}
+	if (![value isKindOfClass:NSString.class]) {
+		*why = "the preferences' System/System is not what configd writes";
+		return -1;
+	}
+	*length = (CFIndex)[value length];
+	return 1;
+}
+
+/*
+ * A DNS label from a name, as lockdownd makes LocalHostName and HostName of the name Settings gives it (sanitize_device_name,
+ * 24A437 0x100006f84): 1 to 63 characters; " ", "_" and "--" made "-"; "-" trimmed off both ends; each word's Latin
+ * transcription (CFStringTokenizer, word boundaries); then "Latin; NFD; [^-_a-zA-Z0-9] Remove"; 1 to 63 characters left,
+ * else none (lockdownd then takes "iPhone"). A name with an apostrophe and a space: the space a "-", the apostrophe gone.
+ */
+static CFStringRef
+dns_label(CFStringRef name)
+{
+	CFIndex length = CFStringGetLength(name);
+
+	if (length < 1 || length > 63) {
+		return NULL;
+	}
+	CFMutableStringRef text = CFStringCreateMutableCopy(NULL, 0, name);
+	if (text == NULL) {
+		return NULL;
+	}
+	CFStringFindAndReplace(text, CFSTR(" "), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
+	CFStringFindAndReplace(text, CFSTR("_"), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
+	CFStringFindAndReplace(text, CFSTR("--"), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
+	CFStringTrim(text, CFSTR("-"));
+	if (CFStringGetLength(text) < 1) {
+		CFRelease(text);
+		return NULL;
+	}
+	CFMutableStringRef latin = NULL;
+	CFStringTokenizerRef words = CFStringTokenizerCreate(NULL, text, CFRangeMake(0, CFStringGetLength(text)),
+	    kCFStringTokenizerUnitWordBoundary | kCFStringTokenizerAttributeLatinTranscription, NULL);
+	if (words != NULL) {
+		latin = CFStringCreateMutable(NULL, 0);
+		while (CFStringTokenizerAdvanceToNextToken(words) != kCFStringTokenizerTokenNone) {
+			CFTypeRef word = CFStringTokenizerCopyCurrentTokenAttribute(words, kCFStringTokenizerAttributeLatinTranscription);
+			if (word != NULL) {
+				CFStringAppend(latin, word);
+				CFRelease(word);
+			}
+		}
+		CFRelease(words);
+	} else {
+		latin = CFStringCreateMutableCopy(NULL, 0, text);
+	}
+	CFRelease(text);
+	if (latin == NULL) {
+		return NULL;
+	}
+	CFRange all = CFRangeMake(0, CFStringGetLength(latin));
+	CFStringTransform(latin, &all, CFSTR("Latin; NFD; [^-_a-zA-Z0-9] Remove"), false);
+	length = CFStringGetLength(latin);
+	CFStringRef label = CFStringCreateWithSubstring(NULL, latin, CFRangeMake(0, length < 255 ? length : 255));
+	CFRelease(latin);
+	if (label != NULL && (CFStringGetLength(label) < 1 || CFStringGetLength(label) > 63)) {
+		CFRelease(label);
+		label = NULL;
+	}
+	return label;
+}
+
+/*
+ * (11-26) A name without a HostName (an earlier boot's net_test set only ComputerName and LocalHostName): configd's kern.hostname
+ * comes from HostName first (else DHCP's, LocalHostName.local, "localhost"), and bluetoothd, when configd gives it no ComputerName,
+ * takes SCPreferencesGetHostName and then gethostname() -- "localhost" before configd has set one. So: a HostName made of the
+ * ComputerName there is, as lockdownd makes it (dns_label; "iPhone" if none comes out), under configd's preferences lock; a
+ * HostName already there and the ComputerName are never changed. Nothing is written when anything cannot be read. Only
+ * lengths are printed.
+ */
+static void
+host_name(void)
+{
+	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("net_test name"), NULL);
+
+	if (prefs == NULL || !SCPreferencesLock(prefs, TRUE)) {
+		printf("net_test: name: host name: configd's preferences cannot be locked (SCError %d): nothing done\n", SCError());
+		if (prefs != NULL) {
+			CFRelease(prefs);
+		}
+		return;
+	}
+	CFPropertyListRef system = SCPreferencesPathGetValue(prefs, CFSTR("/System/System"));
+	CFTypeRef computer = system != NULL && CFGetTypeID(system) == CFDictionaryGetTypeID() ?
+	    CFDictionaryGetValue(system, CFSTR("ComputerName")) : NULL;
+	CFTypeRef host = system != NULL && CFGetTypeID(system) == CFDictionaryGetTypeID() ?
+	    CFDictionaryGetValue(system, CFSTR("HostName")) : NULL;
+	if (host != NULL) {
+		/* (read before prefs goes: the string is prefs' own, and was read after it -- signal 11 here every boot) */
+		if (CFGetTypeID(host) == CFStringGetTypeID()) {
+			printf("net_test: name: host name there (%ld characters): left as it is\n", (long)CFStringGetLength(host));
+		} else {
+			printf("net_test: name: host name there, not a string: left as it is\n");
+		}
+		SCPreferencesUnlock(prefs);
+		CFRelease(prefs);
+		return;
+	}
+	if (computer == NULL || CFGetTypeID(computer) != CFStringGetTypeID() || CFStringGetLength(computer) == 0) {
+		SCPreferencesUnlock(prefs);
+		CFRelease(prefs);
+		printf("net_test: name: no host name, and configd's preferences show no name under the lock: nothing done\n");
+		return;
+	}
+	CFStringRef label = dns_label(computer);
+	if (label == NULL) {
+		label = CFRetain(DEFAULT_NAME);     /* (as lockdownd: MarketingDeviceFamilyName) */
+	}
+	CFIndex length = CFStringGetLength(label);
+	bool ok = SCPreferencesSetHostName(prefs, label) && SCPreferencesCommitChanges(prefs) && SCPreferencesApplyChanges(prefs);
+	int error = ok ? 0 : SCError();
+	CFRelease(label);
+	SCPreferencesUnlock(prefs);
+	CFRelease(prefs);
+	if (ok) {
+		printf("net_test: name: no host name: now one made of the name (%ld characters)\n", (long)length);
+	} else {
+		printf("net_test: name: the host name could not be set (SCError %d)\n", error);
+	}
+}
+
+static void
+name(void)
+{
+	double start = seconds();
+	SCDynamicStoreRef session = NULL;
+	CFIndex length;
+	const char *why = "";
+	int kept;
+
+	/* configd answers once it is up (a minute at most); it has read its preferences file by then */
+	while ((session = SCDynamicStoreCreate(NULL, CFSTR("net_test name"), NULL, NULL)) == NULL && seconds() - start < 120) {
+		sleep(2);
+	}
+	if (session == NULL) {
+		printf("net_test: name: no session with configd after %.0f s: nothing done\n", seconds() - start);
+		return;
+	}
+	CFRelease(session);
+	/* first without the lock: the usual answer, a name, costs nothing */
+	if ((kept = stored_name(&length, &why)) != 0) {
+		if (kept > 0) {
+			printf("net_test: name: the phone has a name (%ld characters): left as it is\n", (long)length);
+			host_name();
+		} else {
+			printf("net_test: name: the stored name cannot be read (%s): nothing done\n", why);
+		}
+		return;
+	}
+	/* none: configd's preferences locked (lockdownd, which Settings renames through, waits on the same lock), and looked
+	   at again under the lock, through SCPreferences and as the file; only then written */
+	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("net_test name"), NULL);
+	if (prefs == NULL || !SCPreferencesLock(prefs, TRUE)) {
+		printf("net_test: name: configd's preferences cannot be locked (SCError %d): nothing done\n", SCError());
+		if (prefs != NULL) {
+			CFRelease(prefs);
+		}
+		return;
+	}
+	CFPropertyListRef system = SCPreferencesPathGetValue(prefs, CFSTR("/System/System"));
+	CFTypeRef now = system != NULL && CFGetTypeID(system) == CFDictionaryGetTypeID() ?
+	    CFDictionaryGetValue(system, CFSTR("ComputerName")) : NULL;
+	bool none = (system == NULL || CFGetTypeID(system) == CFDictionaryGetTypeID()) &&
+	    (now == NULL || (CFGetTypeID(now) == CFStringGetTypeID() && CFStringGetLength(now) == 0));
+	if (!none || (kept = stored_name(&length, &why)) != 0) {
+		SCPreferencesUnlock(prefs);
+		CFRelease(prefs);
+		if (!none || kept > 0) {
+			printf("net_test: name: the phone has a name (seen under the lock): left as it is\n");
+			host_name();
+		} else {
+			printf("net_test: name: the stored name cannot be read (%s): nothing done\n", why);
+		}
+		return;
+	}
+	CFStringRef label = dns_label(DEFAULT_NAME);
+	if (label == NULL) {
+		label = CFRetain(DEFAULT_NAME);     /* (as lockdownd: MarketingDeviceFamilyName) */
+	}
+	bool ok = SCPreferencesSetComputerName(prefs, DEFAULT_NAME, kCFStringEncodingUTF8) &&
+	    SCPreferencesSetHostName(prefs, label) && SCPreferencesSetLocalHostName(prefs, label) &&
+	    SCPreferencesCommitChanges(prefs) && SCPreferencesApplyChanges(prefs);
+	int error = ok ? 0 : SCError();
+	CFRelease(label);
+	SCPreferencesUnlock(prefs);
+	CFRelease(prefs);
+	if (ok) {
+		printf("net_test: name: no name (%s): now \"iPhone\" (configd's ComputerName, HostName and LocalHostName)\n", why);
+	} else {
+		printf("net_test: name: the name could not be set (SCError %d)\n", error);
+	}
+}
+
+/*
+ * (r9, 11-26) namewatch: Settings' renames when lockdownd does not answer. On iOS 27 here lockdownd starts and then stops
+ * answering (its log ends after "data_ark_set ... UseRaptorCerts"), so Settings' SetDeviceName gets no answer.
+ * libhakios-name-settings.dylib (components/name/inject_name_settings.c) then writes the new name into NAME_REQUEST (a file
+ * of the mobile user, 0600, put there by rename) and posts NAME_REQUEST_NOTE; this step (root, rc.jobs) does what lockdownd's
+ * set_device_name does -- configd's ComputerName, and HostName + LocalHostName made of it (dns_label, else "iPhone") --
+ * under configd's preferences lock, removes the file and posts NAME_DONE_NOTE. Only lengths are printed, never the name.
+ * A request left from an earlier boot is removed unread.
+ */
+#include <notify.h>
+#define NAME_REQUEST      "/private/var/mobile/Library/Caches/com.hakios.name-request"
+#define NAME_REQUEST_NOTE "com.hakios.name.request"
+#define NAME_DONE_NOTE    "com.hakios.name.done"
+
+static void
+name_apply(void)
+{
+	char text[1024];
+	struct stat st;
+	ssize_t n;
+	int fd = open(NAME_REQUEST, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+
+	if (fd < 0) {
+		printf("net_test: namewatch: asked, but no request there (errno %d)\n", errno);
+		return;
+	}
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != 501 && st.st_uid != 0) || st.st_size < 1 ||
+	    st.st_size > 1000) {
+		close(fd);
+		unlink(NAME_REQUEST);
+		printf("net_test: namewatch: request refused (not a small file of the mobile user)\n");
+		return;
+	}
+	n = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	unlink(NAME_REQUEST);
+	CFStringRef raw = n > 0 ? CFStringCreateWithBytes(NULL, (const UInt8 *)text, n, kCFStringEncodingUTF8, false) : NULL;
+	if (raw == NULL) {
+		printf("net_test: namewatch: request refused (not UTF-8)\n");
+		return;
+	}
+	CFMutableStringRef name = CFStringCreateMutableCopy(NULL, 0, raw);
+	CFRelease(raw);
+	CFStringTrimWhitespace(name);
+	CFIndex length = CFStringGetLength(name);
+	if (length < 1 || length > 255) {
+		CFRelease(name);
+		printf("net_test: namewatch: request refused (%ld characters)\n", (long)length);
+		return;
+	}
+	CFStringRef label = dns_label(name);
+	if (label == NULL) {
+		label = CFRetain(DEFAULT_NAME);     /* (as lockdownd: MarketingDeviceFamilyName) */
+	}
+	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("net_test namewatch"), NULL);
+	bool ok = false;
+	int error = 0;
+	if (prefs != NULL && SCPreferencesLock(prefs, TRUE)) {
+		ok = SCPreferencesSetComputerName(prefs, name, kCFStringEncodingUTF8) && SCPreferencesSetHostName(prefs, label) &&
+		    SCPreferencesSetLocalHostName(prefs, label) && SCPreferencesCommitChanges(prefs) && SCPreferencesApplyChanges(prefs);
+		error = ok ? 0 : SCError();
+		SCPreferencesUnlock(prefs);
+	} else {
+		error = SCError();
+	}
+	if (prefs != NULL) {
+		CFRelease(prefs);
+	}
+	CFIndex label_length = CFStringGetLength(label);
+	CFRelease(label);
+	CFRelease(name);
+	if (ok) {
+		printf("net_test: namewatch: the name (%ld characters) set: configd's ComputerName, HostName and LocalHostName "
+		    "(%ld characters)\n", (long)length, (long)label_length);
+		notify_post(NAME_DONE_NOTE);
+	} else {
+		printf("net_test: namewatch: the name could not be set (SCError %d)\n", error);
+	}
+}
+
+static void
+namewatch(void)
+{
+	int token;
+
+	if (unlink(NAME_REQUEST) == 0) {
+		printf("net_test: namewatch: a request from before this boot removed unread\n");
+	}
+	if (notify_register_dispatch(NAME_REQUEST_NOTE, &token, dispatch_get_main_queue(), ^(int t) {
+		(void)t;
+		name_apply();
+	}) != NOTIFY_STATUS_OK) {
+		printf("net_test: namewatch: cannot listen for %s\n", NAME_REQUEST_NOTE);
+		return;
+	}
+	printf("net_test: namewatch: waiting for Settings' renames (%s)\n", NAME_REQUEST_NOTE);
+	dispatch_main();
+}
+
+/* ---- watch ------------------------------------------------------------------------------------------ */
+
+static double watch_start;
+
+static void
+watch_changed(SCDynamicStoreRef session, CFArrayRef keys, void *info)
+{
+	for (CFIndex i = 0; i < CFArrayGetCount(keys); i++) {
+		NSString *key = (__bridge NSString *)CFArrayGetValueAtIndex(keys, i);
+		id value = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)key));
+		NSString *names = [value isKindOfClass:NSDictionary.class] ?
+		    [[[(NSDictionary *)value allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" "] : @"";
+
+		printf("net_test: watch +%.2f s: %s %s%s%s\n", seconds() - watch_start, key.UTF8String, value ? "set" : "REMOVED",
+		    value ? ": " : "", names.UTF8String);
+	}
+}
+
+static void
+watch(double limit)
+{
+	SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test watch"), (void *)watch_changed, NULL);
+	NSArray *patterns = @[ @"State:/Network/Service/[^/]+/IPv4", @"State:/Network/Interface/en0/.*", @"State:/Network/Global/IPv4" ];
+	CFRunLoopSourceRef source;
+
+	if (session == NULL || !SCDynamicStoreSetNotificationKeys(session, NULL, (__bridge CFArrayRef)patterns) ||
+	    (source = SCDynamicStoreCreateRunLoopSource(NULL, session, 0)) == NULL) {
+		printf("net_test: watch: no session with configd\n");
+		return;
+	}
+	watch_start = seconds();
+	printf("net_test: watch: for %.0f s\n", limit);
+	CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
+	CFRunLoopRunInMode(kCFRunLoopDefaultMode, limit, false);
+	CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
+	CFRelease(source);
+	CFRelease(session);
+}
+
+/* ---- wrongjoin --------------------------------------------------------------------------------------- */
+
+struct apple80211req {
+	char name[16];
+	int32_t type, value;
+	uint32_t length;
+	void *data __attribute__((aligned(8)));
+};
+
+#define SIOCSA80211     0x802869c8u
+#define SIOCGA80211     0xc02869c9u
+
+static void
+wrongjoin(void)
+{
+	static const char wrong[] = "not-the-passphrase-0";     /* (a passphrase nobody has: the test is that it fails) */
+	uint8_t ssid[32], assoc[592];
+	struct apple80211req request = { .name = "en0" };
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	double start;
+	uint32_t length;
+
+	request.type = 1;
+	request.length = sizeof(ssid);
+	request.data = ssid;
+	if (s < 0 || ioctl(s, SIOCGA80211, &request) != 0 || request.length == 0 || request.length > sizeof(ssid)) {
+		printf("net_test: wrongjoin: no network is joined (or no radio): nothing to try\n");
+		if (s >= 0) {
+			close(s);
+		}
+		return;
+	}
+	length = request.length;
+	/* the layout of Darwin 16.5 (bsd/dev/board/apple80211.c of the kernel): version, mode, authentication lower and
+	 * upper, the name's length and the name, the access point (none: any), the key's version, length and kind (10:
+	 * a passphrase as typed), the key */
+	memset(assoc, 0, sizeof(assoc));
+	*(uint32_t *)(assoc + 0x00) = 1;
+	*(uint16_t *)(assoc + 0x04) = 1;
+	*(uint16_t *)(assoc + 0x06) = 1;
+	*(uint16_t *)(assoc + 0x08) = 8;
+	*(uint32_t *)(assoc + 0x0c) = length;
+	memcpy(assoc + 0x10, ssid, length);
+	*(uint32_t *)(assoc + 0x38) = 1;
+	*(uint32_t *)(assoc + 0x3c) = sizeof(wrong) - 1;
+	*(uint32_t *)(assoc + 0x40) = 10;
+	memcpy(assoc + 0x48, wrong, sizeof(wrong) - 1);
+	memset(&request, 0, sizeof(request));
+	strlcpy(request.name, "en0", sizeof(request.name));
+	request.type = 20;
+	request.length = sizeof(assoc);
+	request.data = assoc;
+	start = seconds();
+	if (ioctl(s, SIOCSA80211, &request) != 0) {
+		printf("net_test: wrongjoin: the kernel refuses the request: %s\n", strerror(errno));
+		close(s);
+		return;
+	}
+	printf("net_test: wrongjoin: a join with a wrong passphrase is asked for (a name of %u bytes)\n", length);
+	for (;;) {
+		memset(&request, 0, sizeof(request));
+		strlcpy(request.name, "en0", sizeof(request.name));
+		request.type = 21;
+		if (ioctl(s, SIOCGA80211, &request) != 0) {
+			printf("net_test: wrongjoin: the result cannot be asked for: %s\n", strerror(errno));
+			break;
+		}
+		if (request.value != 0 || seconds() - start > 60) {
+			printf("net_test: wrongjoin: the result is %d after %.1f s%s\n", request.value, seconds() - start, request.value == 21 ?
+			    " (Apple80211's \"invalid PMK\": a wrong passphrase)" : request.value == 0 ? " (NOT OVER)" : "");
+			break;
+		}
+		usleep(200000);
+	}
+	close(s);
+}
+
+/* IF's link address and IPv4 address; false if it has not both */
+static bool
+link_and_address(const char *interface, uint8_t mac[6], struct in_addr *address)
+{
+	struct ifaddrs *list, *a;
+	bool have_mac = false, have_address = false;
+
+	if (getifaddrs(&list) != 0) {
+		return false;
+	}
+	for (a = list; a != NULL; a = a->ifa_next) {
+		if (a->ifa_addr == NULL || strcmp(a->ifa_name, interface) != 0) {
+			continue;
+		}
+		if (a->ifa_addr->sa_family == AF_LINK && ((struct sockaddr_dl *)a->ifa_addr)->sdl_alen == 6) {
+			memcpy(mac, LLADDR((struct sockaddr_dl *)a->ifa_addr), 6);
+			have_mac = true;
+		} else if (a->ifa_addr->sa_family == AF_INET && !have_address) {
+			*address = ((struct sockaddr_in *)a->ifa_addr)->sin_addr;
+			have_address = true;
+		}
+	}
+	freeifaddrs(list);
+	return have_mac && have_address;
+}
+
+static void
+announce(const char *interface, double period)
+{
+	struct ifreq request;
+	unsigned int complete = 1;
+	unsigned sent = 0;
+	int bpf = -1;
+
+	for (int n = 0; n < 16 && bpf < 0; n++) {
+		char path[16];
+
+		snprintf(path, sizeof(path), "/dev/bpf%d", n);
+		bpf = open(path, O_WRONLY);
+	}
+	memset(&request, 0, sizeof(request));
+	strlcpy(request.ifr_name, interface, sizeof(request.ifr_name));
+	if (bpf < 0 || ioctl(bpf, BIOCSETIF, &request) != 0 || ioctl(bpf, BIOCSHDRCMPLT, &complete) != 0) {
+		printf("net_test: announce %s: no packet filter to send through (%s)\n", interface, strerror(errno));
+		return;
+	}
+	printf("net_test: announce %s: its address to everybody every %.0f s, from now on\n", interface, period);
+	for (;;) {
+		uint8_t frame[42], mac[6];
+		struct in_addr address;
+
+		if (link_and_address(interface, mac, &address)) {
+			memset(frame, 0xff, 6);                         /* to everybody ... */
+			memcpy(frame + 6, mac, 6);                      /* ... from us: an ARP */
+			frame[12] = 0x08, frame[13] = 0x06;
+			frame[14] = 0, frame[15] = 1;                   /* Ethernet's addresses ... */
+			frame[16] = 0x08, frame[17] = 0;                /* ... for IPv4's */
+			frame[18] = 6, frame[19] = 4;
+			frame[20] = 0, frame[21] = 1;                   /* a request, */
+			memcpy(frame + 22, mac, 6);                     /* from us, */
+			memcpy(frame + 28, &address, 4);
+			memset(frame + 32, 0, 6);
+			memcpy(frame + 38, &address, 4);                /* for our own address: an announcement */
+			if (write(bpf, frame, sizeof(frame)) == (ssize_t)sizeof(frame) && sent++ == 0) {
+				printf("net_test: announce %s: the first went out (%s)\n", interface, inet_ntoa(address));
+			}
+		}
+		usleep((useconds_t)(period * 1e6));
+	}
+}
+
+/*
+ * nwpath SECONDS: what Network.framework says about the path, which is a different question from
+ * SCNetworkReachability's and is the one some frameworks ask before they fetch anything. The App Store's
+ * page engine watches it (JetEngine.NWPathNetworkInquiry.didChangeNotification is posted in the App Store
+ * on this port), and an engine that believes there is no path asks for nothing and leaves "Loading..." on
+ * the screen -- which is the screen this port shows. Said once at the start and again on every change.
+ */
+static void
+nwpath(double seconds_to_watch)
+{
+	nw_path_monitor_t monitor = nw_path_monitor_create();
+	static const char *const status_names[] = { "invalid", "satisfied", "unsatisfied", "satisfiable" };
+
+	nw_path_monitor_set_queue(monitor, dispatch_get_main_queue());
+	nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+		nw_path_status_t status = nw_path_get_status(path);
+		const char *name = (unsigned)status < 4 ? status_names[(unsigned)status] : "?";
+
+		printf("net_test: nwpath %s (%d): wifi %d, wired %d, cellular %d, loopback %d; "
+		    "IPv4 %d, IPv6 %d, DNS %d; expensive %d, constrained %d\n", name, (int)status,
+		    nw_path_uses_interface_type(path, nw_interface_type_wifi),
+		    nw_path_uses_interface_type(path, nw_interface_type_wired),
+		    nw_path_uses_interface_type(path, nw_interface_type_cellular),
+		    nw_path_uses_interface_type(path, nw_interface_type_loopback),
+		    nw_path_has_ipv4(path), nw_path_has_ipv6(path), nw_path_has_dns(path),
+		    nw_path_is_expensive(path), nw_path_is_constrained(path));
+	});
+	nw_path_monitor_start(monitor);
+	[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds_to_watch]];
+	nw_path_monitor_cancel(monitor);
+}
+
+int
+main(int argc, char **argv)
+{
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	@autoreleasepool {
+		for (int i = 1; i < argc; i++) {
+			const char *step = argv[i];
+
+			if (strcmp(step, "show") == 0) {
+				show(NULL, false);
+			} else if (strcmp(step, "store") == 0) {
+				store(i + 1 < argc && strchr(argv[i + 1], ':') != NULL ? argv[++i] : NULL);
+			} else if (strcmp(step, "dhcp") == 0 && i + 1 < argc) {
+				dhcp(argv[++i]);
+			} else if (strcmp(step, "waitaddr") == 0 && i + 2 < argc) {
+				const char *interface = argv[++i];
+				double start = seconds(), limit = atof(argv[++i]);
+
+				while (!show(interface, true) && seconds() - start < limit) {
+					usleep(250000);
+				}
+				printf("net_test: waitaddr %s: %s after %.1f s\n", interface, show(interface, true) ? "an address" :
+				    "NO address", seconds() - start);
+				show(interface, false);
+			} else if (strcmp(step, "resolve") == 0 && i + 1 < argc) {
+				resolve(argv[++i], NULL, 0);
+			} else if (strcmp(step, "tcp") == 0 && i + 2 < argc) {
+				tcp(argv[i + 1], argv[i + 2]);
+				i += 2;
+			} else if (strcmp(step, "fetch") == 0 && i + 1 < argc) {
+				fetch(argv[++i]);
+			} else if (strcmp(step, "reach") == 0 && i + 1 < argc) {
+				reach(argv[++i]);
+			} else if (strcmp(step, "nwpath") == 0 && i + 1 < argc) {
+				nwpath(atof(argv[++i]));
+			} else if (strcmp(step, "wait") == 0 && i + 1 < argc) {
+				usleep((useconds_t)(atof(argv[++i]) * 1e6));
+			} else if (strcmp(step, "wifi") == 0) {
+				wifi();
+			} else if (strcmp(step, "cell") == 0) {
+				cell();
+			} else if (strcmp(step, "name") == 0) {
+				name();
+			} else if (strcmp(step, "namewatch") == 0) {
+				namewatch();
+			} else if (strcmp(step, "watch") == 0 && i + 1 < argc) {
+				watch(atof(argv[++i]));
+			} else if (strcmp(step, "announce") == 0 && i + 2 < argc) {
+				announce(argv[i + 1], atof(argv[i + 2]));
+				i += 2;
+			} else if (strcmp(step, "wrongjoin") == 0) {
+				wrongjoin();
+			} else {
+				fprintf(stderr, "net_test: bad step \"%s\"\n", step);
+				return 1;
+			}
+		}
+	}
+	return 0;
+}

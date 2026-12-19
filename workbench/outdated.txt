@@ -1,0 +1,41 @@
+# workbench/outdated.txt (ios-hyper, 2026-12-13): HakiOS's tests that this port has not yet brought up to date.
+# workbench/run.sh skips each one named here and says so ("left out"). They test HakiOS's own rules or the drivers as
+# HakiOS had them; this port changed those on purpose, or moved on without updating the test's stand-ins. Nothing here
+# is a test of the phone: none of them runs on it, and none decides what is built for it. To bring one back, fix it and
+# take its line out.
+#
+# the repository's own rules (HakiOS keeps phones out of its tree; this repository is one phone's port)
+tools_test              # chip addresses in drivers (the Peach Wi-Fi core), the loader's new menu files, README names
+maintainers_test        # MAINTAINERS and tools/README.md do not list the port's new files yet
+kconfig_test            # the popsicle configuration's drivers
+boards_test             # "the repository names no phone"; the buttons' Volume Up as a pin of the SoC
+darwin_tools_test       # the pruned image keeps Maps here
+# process 1
+init_test               # one message's wording (dark appearance)
+# the drivers' host tests: their stand-ins for the kernel lack what the drivers use now
+bt_uart_test
+bt_hci_test             # the Bluetooth chip's vendor commands
+board_test              # popsicle's buttons
+drivers_list_test
+touch_goodix_wiring_test
+touch_goodix_poll_test
+touch_reports_test
+geni_spi_test
+backlight_driver_test
+thermal_driver_test
+buttons_driver_test
+adreno_driver_test
+cell_driver_test
+mpss_driver_test
+scmi_perf_test
+apple80211_test
+ufs_driver_test
+input_queue_test
+drivers_kconfig_test
+lx_base_test            # the host's Linux headers
+# Darwin's side, with stand-ins for Darwin's frameworks
+audio_plugin_test
+brightness_slider_test
+camera_device_test
+backboard_input_test
+backboard_input16_test

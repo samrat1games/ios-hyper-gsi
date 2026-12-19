@@ -1,0 +1,137 @@
+diff --git a/cmd/auth.go b/cmd/auth.go
+index 7099ab0..1914595 100644
+--- a/cmd/auth.go
++++ b/cmd/auth.go
+@@ -1,8 +1,11 @@
+ package cmd
+ 
+ import (
++	"bufio"
+ 	"errors"
+ 	"fmt"
++	"os"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/avast/retry-go"
+@@ -25,6 +28,7 @@ func authCmd() *cobra.Command {
+ 
+ func loginCmd() *cobra.Command {
+ 	var email, password, authCode string
++	var passwordStdin bool
+ 
+ 	cmd := &cobra.Command{
+ 		Use:   "login",
+@@ -44,6 +48,14 @@ func loginCmd() *cobra.Command {
+ 				email = value
+ 			}
+ 
++			if passwordStdin {
++				line, err := bufio.NewReader(os.Stdin).ReadString('\n')
++				if err != nil && line == "" {
++					return fmt.Errorf("failed to read password from standard input: %w", err)
++				}
++				password = strings.TrimRight(line, "\r\n")
++			}
++
+ 			if password == "" && !interactive {
+ 				return errors.New("password is required when not running in interactive mode; use the \"--password\" flag")
+ 			}
+@@ -114,6 +126,7 @@ func loginCmd() *cobra.Command {
+ 	cmd.Flags().StringVarP(&email, "email", "e", "", "Apple ID email address or phone number (required)")
+ 	cmd.Flags().StringVarP(&password, "password", "p", "", "password for the Apple ID (required)")
+ 	cmd.Flags().StringVar(&authCode, "auth-code", "", "2FA code for the Apple ID")
++	cmd.Flags().BoolVar(&passwordStdin, "password-stdin", false, "read the password from standard input")
+ 
+ 	return cmd
+ }
+diff --git a/internal/store/backend.go b/internal/store/backend.go
+index 646ebe3..6c5781c 100644
+--- a/internal/store/backend.go
++++ b/internal/store/backend.go
+@@ -38,8 +38,11 @@ type executor struct {
+ 
+ func New(jar http.CookieJar, macAddress func() (string, error)) *Backend {
+ 	transport := http.DefaultTransport.(*http.Transport).Clone()
+-	transport.ResponseHeaderTimeout = 30 * time.Second
+-	transport.IdleConnTimeout = 90 * time.Second
++	// (hakios 12-02) More forgiving on the slow/fragile cellular link, and a hard cap of one connection per
++	// host so retries/fallbacks can never gang up on the modem (downloads are single-connection already).
++	transport.ResponseHeaderTimeout = 120 * time.Second
++	transport.IdleConnTimeout = 180 * time.Second
++	transport.MaxConnsPerHost = 1
+ 	authTransport := transport.Clone()
+ 	authTransport.DisableKeepAlives = true
+ 
+diff --git a/pkg/appstore/appstore_download_parallel.go b/pkg/appstore/appstore_download_parallel.go
+index 676b190..7e53767 100644
+--- a/pkg/appstore/appstore_download_parallel.go
++++ b/pkg/appstore/appstore_download_parallel.go
+@@ -15,7 +15,12 @@ import (
+ 
+ const (
+ 	parallelDownloadThreshold = 128 << 20
+-	parallelDownloadCount     = 4
++	// (hakios 12-02) Was 4. The port's cellular modem gets wedged by multiple simultaneous TLS flows: a big
++	// download (Fortnite ~300 MB) opened 4 connections, timed out mid-transfer, and took the whole data
++	// connection down with it (Safari dead afterwards too). 1 = single connection: the parallel engine then
++	// streams the entire remainder over the one main request (chunkSize == total-offset, zero worker
++	// goroutines), with the existing HTTP-range resume on retry. Slower, but it no longer kills the modem.
++	parallelDownloadCount = 1
+ )
+ 
+ type parallelDownloadError struct {
+diff --git a/pkg/appstore/storefront.go b/pkg/appstore/storefront.go
+index 6172a4c..d8d25d7 100644
+--- a/pkg/appstore/storefront.go
++++ b/pkg/appstore/storefront.go
+@@ -32,11 +32,49 @@ type storefrontBagResult struct {
+ 
+ type storefrontMapping struct{ id, country string }
+ 
++// staticStorefrontCountryCodes maps the well-known iTunes storefront identifiers to their ISO country codes, so a
++// download can resolve its country without the availableStoreFronts network lookup, which is flaky on this port's
++// cellular-only path (and rate-limits after repeated attempts). Only identifiers we are certain of are listed; any
++// other storefront still falls back to the network discovery below.
++var staticStorefrontCountryCodes = map[string]string{
++	"143441": "US", "143442": "FR", "143443": "DE", "143444": "GB", "143445": "AT", "143446": "BE", "143447": "FI",
++	"143448": "GR", "143449": "IE", "143450": "IT", "143451": "LU", "143452": "NL", "143453": "PT", "143454": "ES",
++	"143455": "CA", "143456": "SE", "143457": "NO", "143458": "DK", "143459": "CH", "143460": "AU", "143461": "NZ",
++	"143462": "JP", "143463": "HK", "143464": "SG", "143467": "IN", "143468": "MX", "143469": "RU", "143470": "TW",
++	"143471": "VN", "143472": "ZA", "143473": "MY", "143474": "PH", "143475": "TH", "143476": "ID", "143477": "PK",
++	"143478": "PL", "143479": "SA", "143480": "TR", "143481": "AE", "143482": "HU", "143483": "CL", "143484": "NP",
++	"143485": "PA", "143486": "LK", "143487": "RO", "143488": "MV", "143489": "CZ", "143491": "IL", "143492": "UA",
++	"143493": "KW", "143494": "HR", "143495": "CR", "143496": "SK", "143497": "LB", "143498": "QA", "143499": "SI",
++	"143500": "RS", "143501": "CO", "143502": "VE", "143503": "BR", "143504": "GT", "143505": "AR", "143506": "SV",
++	"143507": "PE", "143508": "DO", "143509": "EC", "143510": "HN", "143511": "JM", "143512": "NI", "143513": "PY",
++	"143514": "UY", "143515": "MO", "143516": "EG", "143517": "KZ", "143518": "EE", "143519": "LV", "143520": "LT",
++	"143521": "MT", "143523": "MD", "143524": "AM", "143525": "BW", "143526": "BG", "143527": "CI", "143528": "JO",
++	"143529": "KE", "143530": "MK", "143531": "MG", "143532": "ML", "143533": "MU", "143534": "NE", "143535": "SN",
++	"143536": "TN", "143537": "UG", "143538": "AI", "143539": "BS", "143540": "AG", "143541": "BB", "143542": "BM",
++	"143543": "VG", "143544": "KY", "143545": "DM", "143546": "GD", "143547": "MS", "143548": "KN", "143549": "LC",
++	"143550": "VC", "143551": "TT", "143552": "TC", "143553": "GY", "143554": "SR", "143555": "BZ", "143556": "BO",
++	"143557": "CY", "143558": "IS", "143559": "BH", "143560": "BN", "143561": "NG", "143562": "OM", "143563": "DZ",
++	"143564": "AO", "143565": "BY", "143566": "UZ", "143567": "LY", "143568": "AZ", "143570": "MM", "143571": "YE",
++	"143572": "TZ", "143573": "GH", "143574": "CM", "143575": "AL", "143576": "BJ", "143577": "BT", "143578": "BF",
++	"143579": "KH", "143580": "CV", "143581": "TD", "143582": "CG", "143583": "FJ", "143584": "GM", "143585": "GW",
++	"143586": "KG", "143587": "LA", "143588": "LR", "143589": "MW", "143590": "MR", "143591": "FM", "143592": "MN",
++	"143593": "MZ", "143594": "NA", "143595": "PW", "143597": "PG", "143598": "ST", "143599": "SC", "143600": "SL",
++	"143601": "SB", "143602": "SZ", "143603": "TJ", "143604": "TM", "143605": "ZW", "143606": "NR", "143608": "TO",
++	"143609": "VU", "143612": "BA", "143613": "CD", "143614": "GA", "143615": "GE", "143617": "IQ", "143619": "ME",
++	"143620": "MA", "143621": "RW", "143622": "ZM", "143624": "XK",
++}
++
+ func (t *appstore) countryCodeFromStoreFront(storeFront string) (string, error) {
+ 	if !validStorefrontIdentifier(storefrontIdentifier(storeFront)) {
+ 		return "", storefrontMappingError(storeFront)
+ 	}
+ 
++	// (hakios) known storefront -> resolved locally, no network: the storefront / bag lookups are flaky on the port's
++	// cellular path
++	if countryCode := staticStorefrontCountryCodes[storefrontIdentifier(storeFront)]; countryCode != "" {
++		return countryCode, nil
++	}
++
+ 	mapping, err := t.discoverStorefront(storeFront, "")
+ 	if err != nil {
+ 		return "", err

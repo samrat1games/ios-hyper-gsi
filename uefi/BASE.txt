@@ -1,0 +1,7 @@
+Mu-Silicium     https://github.com/Project-Silicium/Mu-Silicium.git  7a2ada19841a129f86fb791c0b9a710436c849a4
+  submodule Binaries 94a5ceb55cc8b03409b9160ab0067107a5dad220
+  submodule Common/Mu b8d46c71610318e36a661819e1e3c0b8bdda413a
+  submodule Common/Mu_OEM_Sample b70b4b7bb02c43bf9db2172dfb3ed0457e2361d6
+  submodule Mu_Basecore 3c9c7b2e211e62d2a954ad760a36fe05adc43aa3
+  submodule Silicium-ACPI 1c8bd63a7ffcaecf3c8764a6b01a11e053457543
+  submodule Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl 67b5686b4419b4cb8caa502711c41815f5279751

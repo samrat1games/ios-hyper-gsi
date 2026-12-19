@@ -1,0 +1,49 @@
+name: Something does not work
+description: A build that stops, an install step that fails, or something on the phone that misbehaves.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting it. Please do not attach anything personal (your Apple ID, keys, your phone's identity
+        seed in ~/.config/hakios/identity/, your Wi-Fi's name) and no files of Apple's, Xiaomi's or Qualcomm's.
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where it happens
+      options:
+        - Building (ios-hyper-build.sh)
+        - Copying the phone's files (pull-phone.sh)
+        - Installing iOS's storage area (install-system.sh)
+        - Installing the boot menu (ios-hyper-setup.sh / switch)
+        - The boot menu or starting iOS
+        - Something in iOS (an app, a feature)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what you expected
+      description: The exact message if there was one. Say what you tried already.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      placeholder: |
+        1. ...
+        2. ...
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Your HyperOS version (Settings > About phone) and the ios-hyper commit you built (`git log --oneline -1`).
+      placeholder: "OS3.0.319.0.WPBCNXM, 1a2b3c4"
+  - type: textarea
+    id: log
+    attributes:
+      label: The build's or the script's last lines
+      description: Paste the last lines it printed (check them first for anything personal).
+      render: text

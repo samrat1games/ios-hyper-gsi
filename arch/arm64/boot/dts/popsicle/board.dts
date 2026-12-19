@@ -1,0 +1,123 @@
+/dts-v1/;
+
+// Xiaomi 17 Pro Max. Started by tools/boards.py new from popsicle.dts.
+// Every value here is to be checked against the device before it is relied on (Documentation/porting.md).
+/ {
+	name = "popsicle";                      // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi 17 Pro Max";
+	soc = "sm8850";
+
+	// Nothing yet: a feature is listed once its driver has been seen to work on this board
+	// (Documentation/porting.md goes through them in the order to try).
+	features = "touch-s3910", "buttons-pmic", "gpu-gen8", "torch-pm8350c", "modem-sm8850", "camera-sm8850", "rear-display", "haptic-cs40l26", "cpufreq-scmi", "bluetooth-wcn-uart", "wifi-peach";   // (torch: the PMH0101's module, same registers)   // battery-uefi: the firmware answers EFI_UNSUPPORTED (SoCCP has it)
+	// (2026-11-22) as the iOS 16.5 port read them: power and volume down on the PMK8850's power-on block (slave 0,
+	// registers 0x1300), volume up on TLMM GPIO 101 (gpio_keys of the tree), low while pressed
+	buttons {
+		pon = <0x013>;
+		pon-name = "the PMK8850's power-on block";
+		volume-up-tlmm = <101>;
+	};
+
+	// The panel: qcom,mdss_dsi_nt37801_wqhd_plus_cmd ("nt37801 amoled cmd mode dsi csot panel with DSC")
+	torch {
+		flash = <0x1ee>;                // the PMH0101's flash LED module (SPMI slave 1, registers 0xee00; our 16.5 hakios.torch.c)
+		alarm = <0x10a>;                // its temperature alarm
+	};
+	backlight {
+		type = "dcs";                   // (2026-11-23) the main panel's own: DCS 0x51 on DSI 0, as our 16.5 hakios.dsi.c sent it
+		panel-mode = "command";
+		min = <7>;
+		max = <5460>;                   // 0x1554: Android's brightest normal level (its HBM goes past it)
+		restore = <2048>;
+		bytes = <2>;                    // 14 bits
+		byte-order = "msb-first";       // qcom,mdss-dsi-bl-inverted-dbv
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x061>;
+		name = "the PMK8850's RTC";
+	};
+
+	// The touch controller's wiring, for a feature "touch-...": its reset and its interrupt are from the tree, and the serial engine it is on;
+	// the engine's clocks and votes, the bus's pins and the supplies are yours to fill in
+	// (arch/arm64/boot/dts/_template/board.dts says where each is).
+	// touch {
+		// serial-engine = <0x01988000>;
+		// interrupt = <201>;
+		// reset = <185>;
+		// coordinates = <0x00017d40 59600>;
+	// };
+
+	// (2026-11-25) The SoC's temperature sensors read (soc.dtsi thermal { tsens }; the readings' own registers, which Android's
+	// tsens driver reads from the same place; never written). The floors are for a chip with EPSS and not used here.
+	thermal {
+		floor-mhz = <1000 1000>;
+	};
+
+	// (2026-11-24) The vibration motor's chip, for the feature "haptic-cs40l26": a Cirrus Logic CS40L26A (it says device
+	// 0x40A270 revision 0xB2: the CS40L27) at 0x43 on the speakers' bus, i2c@1980000 (QUP SE13), from Android's cs40l26@43:
+	// reset-gpios <&tlmm 9 GPIO_ACTIVE_LOW>, interrupts <80 IRQ_TYPE_LEVEL_LOW>, no supplies named. The bus is board/cs35l43.c's
+	// (I2C by hand on 64/65, shared with the CS35L43s at 0x40 and 0x42). f0 170 Hz (cirrus,f0-default 0x2a8000) is the ROM's
+	// business: f0-calibration is the AW86927's trim register, not this chip's -- 0.
+	haptic {
+		sda = <64>;
+		scl = <65>;
+		reset = <9>;
+		interrupt = <80>;
+		f0-calibration = <0>;
+	};
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <161>;
+	};
+
+	// (2026-11-24) Bluetooth: the "Ganges" (gng) half of the WCN combo chip, H4 on QUP wrapper 3 SE5, as the iOS 16.5 port
+	// drove it (hakios.bt.c, hakios.pcie.c, hakios.buttons.c and its logs: "clock source set: 7372800 Hz", "wrapper 3:
+	// hardware version 0x40030000", "GPIO5 of slave 9 (channel 2234, subtype 0x12)", "reference clock rfclka1 on").
+	// bt=-1 looks, bt=1 powers and identifies, bt=2 sends the firmware below and hands it to Darwin.
+	bluetooth {
+		serial-engine = <0x01994000>;   // SE5 of QUPv3 wrapper 3 (qcom,qup_uart@1994000)
+		wrapper = <0x019c0000>;         // qcom,qupv3_3_geni_se@19c0000 (HW_VER at +4)
+		clocks = <0x233f0 0x233f4 0xa8630>;     // GCC halt: wrap3 m_ahb, s_ahb, SE5's CBCR
+		clock-source = <0xa8640>;       // SE5's CMD_RCGR (DFS off on the 16.5 port's boots)
+		vote-register = <0x52018>;      // the APCS vote register, shared with wrapper 4's (the touch controller's)
+		votes = <11 10 8 9 17>;         // core_2x, core, m_ahb, s_ahb, SE5
+		uart-pins = <24 25 26 27>;      // CTS RTS TX RX
+		uart-function = <1>;            // qup3_se5
+		uart-pulls = <1 0 3 3>;         // CTS down, RTS none, TX up, RX up (Android's "active", the 16.5 port's)
+		uart-egpio;                     // TLMM bit 12 on them, as the 16.5 port had (0x1005 0x1004 0x1007 0x1007)
+		enable-ppid = <0x98c>;          // BT_EN: GPIO5 of the PMH0104, slave 9, GPIOs from 0x8800
+		enable-bus = <1>;               // ... on SPMI bus 1 (soc.dtsi spmi { } cnfg-bus1)
+		wlan-en = <16>;                 // WLAN_EN high before BT_EN, as the 16.5 port (bt_wlan_en=1, its default)
+		sw-ctrl = <18>;                 // qcom,bt-sw-ctrl-gpio
+		// the chip's supplies in the 16.5 port's order and at its voltages (hakios.pcie.c supplies[] + the BT antenna's)
+		supplies = "L2G_E0", "L3G_E0", "L3K_E1", "S1J_E1", "S2J_E1", "S7F_E0", "S8F_E0", "L6K_E1";
+		supply-mv = <1800 1200 1200 892 892 1328 1876 1800>;
+		rf-clock = "rfclka1";           // the reference clock (16.5: "reference clock rfclka1 on (0x46000)")
+		firmware = "fw";                // firmware/popsicle/fw/ -> the small image's /fw (root26-darwin.sh BOARD=popsicle)
+		rampatch = "gngbtfw20.tlv";     // TLV patch, download mode 3
+		nvm = "gngbtnv20.p3e";          // gngbtnv20.b3e as the 16.5 port sent it: in-band sleep off, 115200 baud, deep
+		                                // sleep off, the calibration files' tags after it (make-nvm.py; 19611 bytes)
+	};
+	// (2026-11-22) from the iOS 16.5 port: Mu-Silicium Resources/Configs/popsicle.toml and its memory map
+	loader {
+		fb-base = <0xFC800000>;         // confirmed 2026-11-22: "display 1200 x 2600 at fc800000"
+		dsu-darwin = <2042368>;         // (2026-11-23) the 256 GB DSU file in userdata is darwin; the kernel writes past the
+		                                // first 7.8 GB (the system image), as upstream's layout (darwin-write.py SYSTEM_END)
+		no-watchdog;                    // the hypervisor's watchdog: armed, the loader stalled after "usb: started"
+		                                // (2026-11-22); the iOS 16.5 port's loader never armed it here
+	};
+	uefi {
+		fd-base = <0xC6900000>;         // popsicle.toml [uefi_fd] base
+		fd-size = <0x300000>;           // ... size
+		header-version = <4>;           // popsicle.toml [boot_image] header_version
+	};
+	boot {
+		fastboot-product = "popsicle";  // TO CONFIRM: fastboot getvar product in the phone's own fastboot
+		cpus = <1>;                     // first boots: one core (cores 6-7 need an MPIDR table, see soc.dtsi)
+		bootargs = "gpu=0", "touchscreen=0", "buttons=0", "launchd_unsecure_cache=1"; // first boots: nothing of the phone started (phone_first)
+	};
+};

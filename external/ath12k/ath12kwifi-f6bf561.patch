@@ -1,0 +1,22 @@
+diff --git a/src/nw_sta.c b/src/nw_sta.c
+index 806893f..0a9f11e 100644
+--- a/src/nw_sta.c
++++ b/src/nw_sta.c
+@@ -535,10 +535,15 @@ static void timer_fn(struct work_struct *w) {
+ 
+ static void start_connect(void) {
+   if (C.state != NW_STA_IDLE && C.state != NW_STA_SCANNING) return;
+-  struct bss *best = 0;
++  struct bss *best = 0, *any = 0;
+   lock();
+   for (int i = 0; i < g_nbss; i++) { struct bss *b = &g_bss[i]; if (b->ssid_len != g_req.ssid_len || memcmp(b->ssid, g_req.ssid, b->ssid_len)) continue;
+-    if (g_req.has_bssid && memcmp(b->bssid, g_req.bssid, 6)) continue; if (!best || b->signal > best->signal) best = b; }
++    if (g_req.has_bssid && memcmp(b->bssid, g_req.bssid, 6)) continue;
++    { extern int hakios_dada_wifi_band(void); int wb = hakios_dada_wifi_band();   /* 12-04 nw_band */
++      if (wb == 2 && b->freq >= 4900) { if (!any) any = b; continue; } if (wb == 5 && (b->freq < 4900 || b->freq >= 5925)) { if (!any) any = b; continue; } }
++    if (!best || b->signal > best->signal) best = b; }
++  if (!best && any) { lx_log(4, "wifi: nw_band: no access point in the band asked, any band then"); best = any; }
++  if (best) lx_log(4, "wifi: nw_band: joining on %u MHz", (unsigned)best->freq);
+   if (best) C.ap = *best;
+   unlock();
+   memcpy(C.ssid, g_req.ssid, 32); C.ssid_len = g_req.ssid_len; C.result = 0;

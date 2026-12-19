@@ -1,0 +1,326 @@
+diff --git a/BootShim/BootShim.S b/BootShim/BootShim.S
+index 4d20855..5b7d461 100644
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -28,6 +28,27 @@ _CopyLoop:
+   stp   x2, x3, [x5], #16
+   subs  x6, x6, #16
+   b.ne  _CopyLoop
++
++#ifdef PAYLOAD_BASE
++  /* x4 now points just past the FD: an optional "XNUP" payload may follow (HakiOS) */
++  ldr   w2, [x4]
++  movz  w3, #0x4E58
++  movk  w3, #0x5055, lsl #16
++  cmp   w2, w3
++  b.ne  _NoPayload
++  ldr   w6, [x4, #4]    /* Payload Size */
++  add   x6, x6, #23     /* Header + Round Up to 16 */
++  and   x6, x6, #~15
++  movz  x5, #(PAYLOAD_BASE >> 16), lsl #16
++
++_PayloadLoop:
++  ldp   x2, x3, [x4], #16
++  stp   x2, x3, [x5], #16
++  subs  x6, x6, #16
++  b.ne  _PayloadLoop
++
++_NoPayload:
++#endif
+   ldr   x5, =FD_BASE
+ 
+ _Entry:
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index 9b18ddb..e4d7610 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -22,6 +22,7 @@
+ #include <Configuration/BootDevices.h>
+ 
+ #include "BootManager.h"
++#include "XnuLoader.h"
+ 
+ //
+ // Global Variables
+@@ -104,8 +105,8 @@ PlatformBootManagerAfterConsole ()
+   // Post Setup GOP
+   PostGopSetup (&GopProtocol);
+ 
+-  // Display Boot Logo
+-  Status = DisplayBootGraphic (BG_SYSTEM_LOGO);
++  // (ios-hyper 12-13) no Silicium logo: the phone's boot logo stays until the boot menu draws
++  Status = EFI_SUCCESS;
+   if (EFI_ERROR (Status)) {
+     DEBUG ((EFI_D_ERROR, "%a: Failed to Display Boot Logo! Status = %r\n", __FUNCTION__, Status));
+   }
+@@ -203,6 +204,9 @@ PlatformBootManagerUnableToBoot ()
+ {
+   EFI_STATUS Status;
+ 
++  // Nothing else to boot: hand over to the XNU loader in the boot shim's payload (HakiOS)
++  XnuLoaderMain ();
++
+   // Execute Secondary Unable To Boot
+   DeviceBootManagerUnableToBoot ();
+ 
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+index 2310dc6..9b689ed 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+@@ -14,6 +14,7 @@
+ 
+ [Sources]
+   BootManager.c
++  XnuLoader.c
+   KeyCallback.c
+ 
+ [Packages]
+@@ -37,6 +38,9 @@
+   BootGraphicsLib
+   DevicePathLib
+   PrintLib
++  BaseLib
++  BaseMemoryLib
++  UefiLib
+ 
+ [Pcd]
+   gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+index 8d586b3..b45bf17 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+@@ -18,6 +18,37 @@
+ 
+ #include "Sec.h"
+ 
++#ifdef POPSICLE_SEC_PROBE
++#include <Library/ArmSmcLib.h>
++
++//
++// Bring-up probe: paint the framebuffer white, wait 10 s, then reset through PSCI.
++// A phone that reboots by itself ~10 s after "fastboot boot" has reached SEC; one that stays dark has not.
++//
++STATIC
++VOID
++SecRebootProbe (VOID)
++{
++  EFI_MEMORY_REGION_DESCRIPTOR FrameBufferRegion;
++  ARM_SMC_ARGS                 Args;
++
++  ZeroMem (&FrameBufferRegion, sizeof (FrameBufferRegion));
++  LocateMemoryRegionByName ("Display_Reserved", &FrameBufferRegion);
++  if (FrameBufferRegion.Address != 0 && FrameBufferRegion.Length != 0) {
++    SetMem ((VOID *)FrameBufferRegion.Address, FrameBufferRegion.Length, 0xFF);
++  }
++
++  MicroSecondDelay (10 * 1000 * 1000);
++
++  // PSCI SYSTEM_RESET
++  ZeroMem (&Args, sizeof (Args));
++  Args.Arg0 = 0x84000009;
++  ArmCallSmc (&Args);
++
++  CpuDeadLoop ();
++}
++#endif
++
+ #ifndef MDEPKG_NDEBUG
+ STATIC
+ VOID
+@@ -39,8 +70,9 @@ STATIC
+ VOID
+ PrintFirmwareVersion (VOID)
+ {
+-  // Clear Frame Buffer
+-  ClearFrameBuffer ();
++  // (ios-hyper 12-13) the screen is NOT cleared: the phone's own boot logo (left by the bootloader) stays up until
++  // the boot menu draws, instead of ~18 s of black. ClearFrameBuffer() is kept for a board that wants it.
++  (VOID)ClearFrameBuffer;
+ 
+   // Print UEFI Version Message
+   DEBUG ((EFI_D_WARN, "\n"));
+@@ -94,6 +126,10 @@ SecMain (VOID)
+ {
+   EFI_STATUS Status;
+ 
++#ifdef POPSICLE_SEC_PROBE
++  SecRebootProbe ();
++#endif
++
+   // Do Platform Specific Initialization
+   PlatformInitialize ();
+ 
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.inf b/Silicon/Silicium/SiliciumPkg/Sec/Sec.inf
+index 79afd19..cb54855 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.inf
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.inf
+@@ -46,6 +46,7 @@
+   PrintLib
+   TimerLib
+   HobLib
++  ArmSmcLib
+ 
+ [Ppis]
+   gArmMpCoreInfoPpiGuid
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.c
+new file mode 100644
+index 0000000..308da02
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.c
+@@ -0,0 +1,86 @@
++/**
++  Start the HakiOS XNU loader from the "XNUP" payload the boot shim placed in RAM.
++
++  Runs when BDS finds nothing to boot. If the payload carries "loader.efi", that is
++  started straight from memory (it normally does not return). Otherwise a short report
++  of what was found is printed on the screen and BDS goes on to its "no OS" screen.
++
++  Unlike HakiOS's redwood stage 0, this never writes to storage: the popsicle port must
++  not touch the phone's UFS, and its firmware carries no storage driver anyway.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Uefi.h>
++
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiLib.h>
++
++#include "XnuLoader.h"
++
++//
++// The payload is a list of named blobs. If it carries "loader.efi", that is
++// the real XNU loader: start it straight from memory, so the loader can be
++// iterated on without rebuilding this firmware.
++//
++STATIC
++EFI_STATUS
++StartPayloadLoader ()
++{
++  XNU_PAYLOAD_HEADER *Header = (XNU_PAYLOAD_HEADER *)XNU_PAYLOAD_BASE;
++  UINT8              *Cursor;
++  UINT8              *End;
++  EFI_STATUS          Status;
++
++  if (Header->Magic != XNU_PAYLOAD_MAGIC || Header->Size > XNU_PAYLOAD_MAX_SIZE) {
++    Print (L"XNU loader: no payload at 0x%lx (magic %08x, size %x)\n", XNU_PAYLOAD_BASE, Header->Magic, Header->Size);
++    return EFI_NOT_FOUND;
++  }
++
++  Cursor = (UINT8 *)(Header + 1);
++  End    = Cursor + Header->Size;
++
++  while (Cursor + sizeof (XNU_PAYLOAD_ENTRY) <= End) {
++    XNU_PAYLOAD_ENTRY *Entry = (XNU_PAYLOAD_ENTRY *)Cursor;
++
++    if (Entry->Name[0] == 0) {
++      break;
++    }
++
++    if (AsciiStrnCmp (Entry->Name, "loader.efi", sizeof (Entry->Name)) == 0) {
++      EFI_HANDLE Handle;
++
++      Print (L"XNU loader: starting loader.efi (%u bytes) from the payload\n", Entry->Size);
++
++      Status = gBS->LoadImage (FALSE, gImageHandle, NULL, Entry + 1, Entry->Size, &Handle);
++      if (EFI_ERROR (Status)) {
++        Print (L"XNU loader: LoadImage failed: %r\n", Status);
++        return Status;
++      }
++
++      Status = gBS->StartImage (Handle, NULL, NULL);
++      Print (L"XNU loader: loader.efi returned: %r\n", Status);
++      return Status;
++    }
++
++    Cursor += sizeof (XNU_PAYLOAD_ENTRY) + ALIGN_VALUE (Entry->Size, 16);
++  }
++
++  Print (L"XNU loader: the payload carries no loader.efi\n");
++  return EFI_NOT_FOUND;
++}
++
++VOID
++XnuLoaderMain ()
++{
++  EFI_STATUS Status;
++
++  Status = StartPayloadLoader ();
++  DEBUG ((EFI_D_WARN, "XnuLoaderMain: %r\n", Status));
++
++  // Leave what was printed readable before BDS draws its own screen.
++  gBS->Stall (10000000);
++}
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.h b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.h
+new file mode 100644
+index 0000000..d0176fc
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.h
+@@ -0,0 +1,33 @@
++#ifndef _XNU_LOADER_H_
++#define _XNU_LOADER_H_
++
++//
++// The boot shim copies everything appended after the UEFI FD to this address.
++// The region is marked reserved in the device memory map.
++//
++// popsicle (Xiaomi 17 Pro Max): 0xE0600000. Its device tree leaves 0xD8800000-0xF3800000 free, but /proc/iomem
++// shows RAM only from 0xE0530000 (the firmware holds back the rest). Between tz_merged_region
++// (ends 0xD8800000) and trust_ui_vm_region (starts 0xF3800000). Must match mkxnuimg-popsicle.py, the
++// "XNU Payload" entry of popsiclePkg's MemoryMapLib and PAYLOAD_BASE in xnuloader/loader.c.
++//
++#define XNU_PAYLOAD_BASE      0xE0600000ULL
++#define XNU_PAYLOAD_MAX_SIZE  0x04000000ULL
++#define XNU_PAYLOAD_MAGIC     0x50554E58 // "XNUP"
++
++typedef struct {
++  UINT32 Magic;
++  UINT32 Size;
++} XNU_PAYLOAD_HEADER;
++
++// The header is followed by entries; an empty name ends the list.
++typedef struct {
++  CHAR8  Name[16];
++  UINT32 Size;
++  UINT32 Reserved;
++  // UINT8 Data[Size], padded to 16 bytes
++} XNU_PAYLOAD_ENTRY;
++
++VOID
++XnuLoaderMain ();
++
++#endif /* _XNU_LOADER_H_ */
+diff --git a/Resources/Configs/popsicle.toml b/Resources/Configs/popsicle.toml
+new file mode 100644
+index 0000000..1d96d51
+--- /dev/null
++++ b/Resources/Configs/popsicle.toml
+@@ -0,0 +1,25 @@
++#
++# Boot Shim Configs
++#
++[boot_shim]
++requires_kernel_header = true
++
++#
++# UEFI FD Configs
++#
++[uefi_fd]
++base = 0xC6900000
++size = 0x300000
++
++#
++# Android Boot Image Kernel Configs
++#
++[boot_image_kernel]
++kernel_compression = "gzip"
++append_dtb         = true
++
++#
++# Android Boot Image Configs
++#
++[boot_image]
++header_version = 4

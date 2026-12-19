@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- copied by root26-darwin.sh into $IOS/jobs26 (as com.ioshyper.reard); 16.5 ran "locsim gps" from jb-persist.sh as root.
+     "locsim gps" never exits; a failure (1: no CLSimulationManager) is started again after ThrottleInterval. Its lines
+     ("locsim: ...", never a coordinate) go to the console. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.ioshyper.locsim</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/locsim</string>
+		<string>gps</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>UserName</key>
+	<string>root</string>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

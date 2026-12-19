@@ -1,0 +1,1 @@
+SOURCE: live device tree of the Xiaomi 17 Pro Max (popsicle), /sys/firmware/fdt under HyperOS 3 (xiaomi.eu OS3.0.319.0.WPBCNXM)

@@ -1,0 +1,63 @@
+.DS_Store
+__pycache__/
+*.o
+*.dylib
+*.efi
+*.bin
+*.mbn
+*.dtb
+*.ipsw
+*.apfs
+*.metallib
+tools/export.local
+arch/arm64/tools/a64census
+arch/arm64/tools/pacstrip
+darwin/userland/obj26/
+darwin/userland/obj27/
+*.obj
+
+# what tools/boards.py gen writes (the tables the code is built with, for the boards that are there)
+/build/
+# the userland's own builds
+/userland/build/
+# Metal's builds (components/metal/tools/air/mk-host.sh: Mesa for this machine; mk-mesa26-linux.sh, mk-metal-linux.sh)
+/components/metal/build
+# device packages brought in with tools/device.py: they are kept on the devices branch, not here
+/arch/arm64/boot/dts/*/
+!/arch/arm64/boot/dts/_template/
+!/arch/arm64/boot/dts/qemu-virt/
+# (ios-hyper) this port's phone: its device package is published (written for this port; no data of the phone's own)
+!/arch/arm64/boot/dts/popsicle/
+/devices/
+qemu-kernel.log
+
+# the package manager's prefix components/tweaks/tools/mk-jb.sh fetches (Procursus, Sileo, ElleKit): somebody else's packages
+/components/tweaks/jb/
+
+# a phone's own files, taken from it or built from its firmware (arch/arm64/boot/mkboot.py, Documentation/porting.md): never published
+/firmware/*
+!/firmware/README.md
+# ... and the vendor's firmware userland/userland/build.sh puts into the small image (userland/README.md): fw-gpu, fw-wifi,
+# fw-audio, fw-haptic, fw-bt, fw-camera beside it
+/userland/fw-*/
+
+# what bench makes and fetches: its logs, the images it sends
+/logs/
+/resident.img
+/usb-payload.bin
+/run-payload.bin
+/run-identity.bin
+
+# made by arch/arm64/boot/build.sh from the device tree of your own IPSW (arch/arm64/boot/mkidentity.py): Apple's data
+/arch/arm64/boot/identity.h
+
+# (ios-hyper) made from YOUR phone's files by tools/ios-hyper/phone/arrange-phone-files.py, never published:
+# the audio DSP's graphs out of Xiaomi's calibration database (copied in by build.sh before the kernel's build)
+/drivers/board/sm8850_adsp_graph.h
+/drivers/board/sm8850_adsp_graph_rec.h
+/drivers/board/sm8850_adsp_voice.h
+# (ios-hyper) your build's settings (paths to your IPSW and your phone's files)
+/ios-hyper.conf
+/components/files/doc_pages.h
+/components/audiotune/audiotune_files.h
+/userland/userland/obj/

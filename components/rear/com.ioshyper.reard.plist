@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- (draft) written by root26-darwin.sh into $IOS/jobs26 (heredoc, as com.ioshyper.installerd); 16.5 ran reard from rc.jobs as root -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.ioshyper.reard</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/reard</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>UserName</key>
+	<string>root</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>

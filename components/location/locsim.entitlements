@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- iOS's location simulation (locationd's CLSimulationXPCServerInterface, Mach service com.apple.locationd.simulation):
+	     components/location/locsim.m. As 16.5's userland/src/locsim.entitlements; 27.2's locationd still checks this name. -->
+	<key>com.apple.locationd.simulation</key>
+	<true/>
+</dict>
+</plist>

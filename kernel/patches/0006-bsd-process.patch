@@ -1,0 +1,1585 @@
+diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -91,6 +91,16 @@ ml_grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t ex
+ 				return 10;
+ 			case CPU_SUBTYPE_ARM64_ALL:
+ 				return 9;
++#if !__has_feature(ptrauth_calls)
++			/*
++			 * hakios: a core without pointer authentication runs arm64e code as arm64. Its PAC
++			 * instructions are identities there: pacstrip rewrote them, osfmk/arm64/a64emu.c
++			 * does the rest, and nothing is ever signed (exec sets IMGPF_NOJOP, the shared-region and
++			 * dyld pagers write authenticated pointers unsigned). After any arm64 slice.
++			 */
++			case CPU_SUBTYPE_ARM64E:
++				return 8;
++#endif
+ 			}
+ 			break;
+ 
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -36,6 +36,92 @@
+ #include <security/mac_framework.h>
+ #endif
+ 
++/*
++ * Bring-up aid: boot-arg systrace=1 logs every BSD system call that fails,
++ * systrace=2 logs all of them (to the kernel message buffer). For calls that
++ * take a path, the path is shown. systrace_name=NAME keeps it to the processes
++ * of that name: with a whole system running, everybody's failed calls are
++ * megabytes a minute.
++ */
++static TUNABLE(uint32_t, systrace_level, "systrace", 0);
++static TUNABLE_STR(systrace_name, MAXCOMLEN + 1, "systrace_name", "");
++extern const char *syscallnames[];
++
++static void
++systrace_report(struct proc *proc, unsigned short syscode, struct uthread *uthread, int error)
++{
++	/* system calls whose first (or, for the second list, second) argument is a path */
++	static const unsigned short path_arg0[] = {
++		SYS_open, SYS_link, SYS_unlink, SYS_chdir, SYS_mknod, SYS_chmod, SYS_chown, SYS_access, SYS_readlink,
++		SYS_execve, SYS_chroot, SYS_rename, SYS_mkdir, SYS_rmdir, SYS_pathconf, SYS_getattrlist, SYS_setattrlist,
++		SYS_getxattr, SYS_listxattr, SYS_fsctl, SYS_stat64, SYS_lstat64, SYS_statfs64, SYS_open_nocancel,
++		SYS_open_dprotected_np, SYS_symlink, SYS_unmount, SYS_stat64_extended, SYS_lstat64_extended,
++	};
++	static const unsigned short path_arg1[] = {
++		SYS_mount, SYS_posix_spawn, SYS_openat, SYS_openat_nocancel, SYS_fstatat64, SYS_faccessat, SYS_readlinkat,
++		SYS_getattrlistat, SYS_mkdirat, SYS_unlinkat,
++	};
++	char path[160] = "";
++	/*
++	 * Two calls are worth more than their arguments' addresses, because what they ASK is the whole
++	 * of what they do. __mac_syscall carries the policy's name and the request number: this
++	 * kernel's AMFI stand-in answers only 0x5a and 0x60 and returns ENOPOLICY to anything else
++	 * (bsd/kern/kern_minimac.c), so a daemon refused there is refused in a way nothing in user
++	 * space can see -- and a library of ours cannot watch it either, since the call is made inside
++	 * libsystem and dyld interposing only stands between images. The name matters as much as the
++	 * number: the same call goes to Sandbox as well. And sysctl carries its MIB, which is the only
++	 * thing that says what was asked about.
++	 */
++	char detail[112] = "";
++	size_t done;
++
++	if (systrace_level < 2 && (error == 0 || error == EJUSTRETURN || error == ERESTART)) {
++		return;
++	}
++	if (systrace_name[0] != 0 && strncmp(proc->p_comm, systrace_name, MAXCOMLEN) != 0) {
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(path_arg0) / sizeof(path_arg0[0]); i++) {
++		if (path_arg0[i] == syscode) {
++			(void)copyinstr((user_addr_t)uthread->uu_arg[0], path, sizeof(path), &done);
++		}
++	}
++	for (unsigned i = 0; i < sizeof(path_arg1) / sizeof(path_arg1[0]); i++) {
++		if (path_arg1[i] == syscode) {
++			(void)copyinstr((user_addr_t)uthread->uu_arg[1], path, sizeof(path), &done);
++		}
++	}
++	path[sizeof(path) - 1] = 0;
++	if (syscode == SYS___mac_syscall) {
++		char policy[32] = "";
++
++		(void)copyinstr((user_addr_t)uthread->uu_arg[0], policy, sizeof(policy), &done);
++		policy[sizeof(policy) - 1] = 0;
++		snprintf(detail, sizeof(detail), " policy \"%s\" request %lld", policy,
++		    (long long)uthread->uu_arg[1]);
++	} else if (syscode == SYS_sysctl) {
++		int mib[6];
++		unsigned count = (unsigned)uthread->uu_arg[1];
++
++		if (count > 6) {
++			count = 6;
++		}
++		if (count > 0 && copyin((user_addr_t)uthread->uu_arg[0], mib, count * sizeof(mib[0])) == 0) {
++			size_t used = (size_t)snprintf(detail, sizeof(detail), " mib");
++
++			for (unsigned i = 0; i < count && used + 12 < sizeof(detail); i++) {
++				used += (size_t)snprintf(detail + used, sizeof(detail) - used, " %d", mib[i]);
++			}
++		}
++	}
++	detail[sizeof(detail) - 1] = 0;
++	printf("systrace: %s[%d] %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)%s%s%s%s = %d\n",
++	    proc->p_comm, proc_getpid(proc), syscallnames[syscode],
++	    (unsigned long long)uthread->uu_arg[0], (unsigned long long)uthread->uu_arg[1],
++	    (unsigned long long)uthread->uu_arg[2], (unsigned long long)uthread->uu_arg[3],
++	    path[0] ? " \"" : "", path, path[0] ? "\"" : "", detail, error);
++}
++
+ #if CONFIG_DTRACE
+ extern int32_t dtrace_systrace_syscall(struct proc *, void *, int *);
+ extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
+@@ -181,6 +267,10 @@ unix_syscall(
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ 
++	if (__improbable(systrace_level != 0)) {
++		systrace_report(proc, syscode, uthread, error);
++	}
++
+ #if CONFIG_MACF
+ skip_syscall:
+ #endif /* CONFIG_MACF */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -146,6 +146,7 @@
+ #include <net/if_ether.h>               /* for ether_family_init() */
+ #include <net/if_gif.h>                 /* for gif_init() */
+ #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
++#include <sys/board/input.h>          /* hakios_drivers_init() */
+ #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
+ #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
+ #include <netinet/flow_divert.h>        /* flow_divert_init() */
+@@ -498,7 +499,7 @@ bsd_init(void)
+ 	check_for_failure_injection(XNU_STAGE_BSD_INIT_START);
+ #endif
+ 
+-#define DEBUG_BSDINIT 0
++#define DEBUG_BSDINIT 1 /* bring-up: trace bsd_init steps (only visible with -enable_kprintf_spam) */
+ 
+ #if DEBUG_BSDINIT
+ #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
+@@ -1002,6 +1003,7 @@ bsd_init(void)
+ 
+ 		bsd_init_kprintf("calling devfs_kernel_mount\n");
+ 		devfs_kernel_mount(mounthere);
++		hakios_drivers_init();          /* every driver of ours, in order (bsd/dev/board/drivers.c) */
+ 	}
+ #endif /* DEVFS */
+ 
+@@ -1030,7 +1032,7 @@ bsd_init(void)
+ 
+ 			error = imageboot_pivot_image(dmgpath, IMAGEBOOT_DMG, "/System/Volumes/BaseSystem", "System/Volumes/macOS", rooted_dmg, skip_signature_check);
+ 			if (error) {
+-				bsd_init_kprintf("couldn't mount BaseSystem dmg: error = %d", error);
++				bsd_init_kprintf("couldn't mount BaseSystem dmg: error = %d\n", error);
+ 			} else {
+ 				IOSetImageBoot();
+ 			}
+@@ -1103,7 +1105,7 @@ bsdinit_task(void)
+ 	}
+ #endif
+ 
+-	bsd_init_kprintf("bsd_do_post - done");
++	bsd_init_kprintf("bsd_do_post - done\n");
+ 
+ 	load_init_program(p);
+ 	lock_trace = 1;
+diff --git a/bsd/kern/kern_credential.c b/bsd/kern/kern_credential.c
+--- a/bsd/kern/kern_credential.c
++++ b/bsd/kern/kern_credential.c
+@@ -3722,7 +3722,13 @@ kauth_cred_alloc(kauth_cred_t parent_cred, kauth_cred_t model_cred)
+ 	newcred = zalloc_ro(ZONE_ID_KAUTH_CRED, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 	new_rw->crw_cred = newcred;
+ 
+-#if HAS_APPLE_PAC
++	/*
++	 * cr_label is declared OS_PTRAUTH_SIGNED_PTR, which this tree leaves plain unless
++	 * XNU_PTRAUTH_SIGNED_DATA_PTRS is set (libkern/os/base.h, XNU_PTRAUTH_DATA_PTRS_PLAIN).
++	 * Only sign it by hand when the field is actually signed; otherwise the reads (plain) see a
++	 * signed pointer and e.g. the free path hands it to kvtophys as a raw VA and panics.
++	 */
++#if HAS_APPLE_PAC && !XNU_PTRAUTH_DATA_PTRS_PLAIN
+ 	{
+ 		void *naked_ptr = model_cred->cr_label;
+ 		void *signed_ptr;
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8922,12 +8922,17 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 		total_size += event_msg->dv[i].data_length;
+ 	}
+ 
+-	if (total_size > MLEN) {
++	/*
++	 * (hakios 2026-12-06) up to a cluster, not just one small mbuf: Apple's Wi-Fi ASSOC_DONE event carries 0x21c
++	 * bytes (the join's outcome at +0x214) and IO80211 reads 0x1018; refused here, iOS 27's join sheet stayed on
++	 * "Joining..." and its 30 s timer called a working join failed.
++	 */
++	if (total_size > MCLBYTES) {
+ 		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+ 		return EMSGSIZE;
+ 	}
+ 
+-	m = m_get(wait, MT_DATA);
++	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
+ 	if (m == 0) {
+ 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+ 		return ENOMEM;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -180,6 +180,53 @@
+ 
+ #if CONFIG_MEMORYSTATUS
+ #include <sys/kern_memorystatus.h>
++#include "memory_floor.h"
++
++/* the floor under the memory limits of a few of the system's daemons (memory_floor.h), boot-arg memfloor=MB */
++static TUNABLE(uint32_t, memory_floor_mb, "memfloor", MEMORY_FLOOR_DEFAULT_MB);
++
++static const char *
++memory_floor_name(proc_t p)
++{
++	return p->p_name[0] != 0 ? p->p_name : p->p_comm;
++}
++
++/* the limits launchd gives with the spawn of one of them */
++static void
++memory_floor_given(proc_t p, int32_t *active, int32_t *inactive)
++{
++	int32_t active_was = *active, inactive_was = *inactive;
++
++	if (memory_floor_raise(memory_floor_name(p), (int32_t)memory_floor_mb, active, inactive)) {
++		printf("memfloor: %s[%d]: its limits, %d MB active and %d MB inactive, raised to %d and %d MB\n",
++		    memory_floor_name(p), proc_getpid(p), active_was, inactive_was, *active, *inactive);
++	}
++}
++
++/*
++ * the limits a process keeps when it becomes one of them by an exec -- xpcproxy, which launchd spawned with the
++ * daemon's limits, and which then becomes the daemon
++ */
++static void
++memory_floor_kept(proc_t p)
++{
++	int32_t active = p->p_memstat_memlimit_active, inactive = p->p_memstat_memlimit_inactive;
++	int32_t active_was = active, inactive_was = inactive;
++	memlimit_options_t options = MEMLIMIT_OPTIONS_NONE;
++
++	if (!memory_floor_raise(memory_floor_name(p), (int32_t)memory_floor_mb, &active, &inactive)) {
++		return;
++	}
++	if (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_ACTIVE_FATAL) {
++		options |= MEMLIMIT_ACTIVE_FATAL;
++	}
++	if (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_INACTIVE_FATAL) {
++		options |= MEMLIMIT_INACTIVE_FATAL;
++	}
++	memorystatus_set_memlimits(p, active, inactive, options);
++	printf("memfloor: %s[%d]: the limits it came with, %d MB active and %d MB inactive, raised to %d and %d MB\n",
++	    memory_floor_name(p), proc_getpid(p), active_was, inactive_was, active, inactive);
++}
+ #endif
+ 
+ #include <IOKit/IOBSD.h>
+@@ -1919,6 +1966,29 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
+  *		activators should not be given the opportunity to attempt
+  *		to activate the image.
+  */
++/* Bring-up aid: with boot-arg systrace set, say which stage of an exec refused the image. */
++extern void loader_log_line(const char *line);
++static TUNABLE(uint32_t, exec_trace, "systrace", 0);
++
++/*
++ * The failed execs and spawns written to the loader's log without systrace: the first 100 of a boot. Any program
++ * can fail as many as it likes, with a path of its own choosing, and the log is a ring the rest of the boot shares.
++ */
++static bool
++exec_failure_logged(void)
++{
++	static uint32_t lines;
++
++	if (exec_trace) {
++		return true;
++	}
++	if (lines >= 100) {
++		return false;
++	}
++	lines++;
++	return true;
++}
++
+ static int
+ exec_mach_imgact(struct image_params *imgp)
+ {
+@@ -2076,6 +2146,9 @@ grade:
+ 	 * Actually load the image file we previously decided to load.
+ 	 */
+ 	lret = load_machfile(imgp, mach_header, thread, &map, &load_result);
++	if (lret != LOAD_SUCCESS && exec_trace) {
++		printf("exectrace: %s: load_machfile failed: %d\n", imgp->ip_ndp->ni_cnd.cn_pnbuf, lret);
++	}
+ 	if (lret != LOAD_SUCCESS) {
+ 		error = load_return_to_errno(lret);
+ 
+@@ -2984,11 +3057,36 @@ exec_activate_image(struct image_params *imgp)
+ 
+ 	ndp = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 
++	/*
++	 * Boot-arg exec_swap=NAME:PATH: a program of that file name is run from PATH instead -- for a job whose
++	 * definition is on the system image (BlueTool: Apple's knows no Qualcomm chip, "result 10", run w83o2; ours,
++	 * /hakios/bin/bluetool, answers for the chip the kernel brought up)
++	 */
++	{
++		static char swap[128];
++		static int swap_read;
++		const char *colon, *base;
++
++		if (!swap_read) {
++			swap_read = 1;
++			(void)PE_parse_boot_arg_str("exec_swap", swap, sizeof(swap));
++		}
++		colon = swap[0] != 0 ? strchr(swap, ':') : NULL;
++		base = strrchr(excpath, '/');
++		base = base != NULL ? base + 1 : excpath;
++		if (colon != NULL && strlen(base) == (size_t)(colon - swap) && strncmp(base, swap, (size_t)(colon - swap)) == 0) {
++			printf("exec: %s run from %s (exec_swap)\n", excpath, colon + 1);
++			excpath = colon + 1;
++		}
++	}
+ 	NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
+ 	    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
+ 
+ again:
+ 	error = namei(ndp);
++	if (error && error != ENOENT && exec_failure_logged()) {
++		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: exec lookup of %s: error %d (uid %d)\n", imgp->ip_strings, error, kauth_getuid()); loader_log_line(hk_line); }
++	}
+ 	if (error) {
+ 		if (error == ERESTART) {
+ 			error = EINTR;
+@@ -3018,6 +3116,9 @@ again:
+ 	}
+ 
+ 	error = exec_check_permissions(imgp);
++	if (error && exec_trace) {
++		printf("exectrace: %s: exec_check_permissions failed: %d\n", imgp->ip_ndp->ni_cnd.cn_pnbuf, error);
++	}
+ 	if (error) {
+ 		goto bad;
+ 	}
+@@ -3517,6 +3618,57 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
+ }
+ 
+ 
++/*
++ * Bring-up aid, boot-arg applog=1: what applications and other programs started without a
++ * terminal say is worth reading here. Their standard output and error, which launchd opens on
++ * /dev/null, go to the console instead (that shows NSLog and the "Terminating app due to
++ * uncaught exception" kind of message). With applog=2 every program also gets
++ * OS_ACTIVITY_DT_MODE in its environment, which makes os_log write to standard error as well:
++ * everything any program logs, and a much slower system. applog_name=NAME[,NAME...], alone
++ * (it implies applog=1) does that for the programs whose file names begin with one of the NAMEs,
++ * which is how to read what one application extension has to say (launchd starts those for
++ * whoever asks, so there is no job description of ours to put the variable in).
++ */
++static TUNABLE(uint32_t, exec_applog, "applog", 0);
++static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
++
++static bool
++exec_applog_oslog(struct image_params *imgp)
++{
++	const char *name, *p = exec_applog_name;
++
++	if (exec_applog >= 2) {
++		return true;
++	}
++	if (*p == 0 || imgp->ip_ndp == NULL) {
++		return false;
++	}
++	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	while (*p != 0) {
++		const char *word = p;
++
++		while (*p != 0 && *p != ',') {
++			p++;
++		}
++		if (p != word && (size_t)(p - word) <= imgp->ip_ndp->ni_cnd.cn_namelen && strncmp(word, name, (size_t)(p - word)) == 0) {
++			return true;
++		}
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return false;
++}
++
++static const char *
++exec_applog_path(int fd, const char *path)
++{
++	if ((exec_applog || exec_applog_name[0] != 0) && (fd == 1 || fd == 2) && strcmp(path, "/dev/null") == 0) {
++		return "/dev/console";
++	}
++	return path;
++}
++
+ /*
+  * exec_handle_file_actions
+  *
+@@ -3587,7 +3739,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+ 			AUDIT_SUBCALL_ENTER(OPEN, p, uthread);
+ 
+ 			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
+-			    CAST_USER_ADDR_T(psfa->psfaa_openargs.psfao_path),
++			    CAST_USER_ADDR_T(exec_applog_path(psfa->psfaa_filedes, psfa->psfaa_openargs.psfao_path)),
+ 			    imgp->ip_vfs_context);
+ 
+ 			error = open1(imgp->ip_vfs_context, ndp,
+@@ -3963,6 +4115,46 @@ spawn_coalitions_release_all(coalition_t coal[COALITION_NUM_TYPES])
+ #endif
+ 
+ #if CONFIG_PERSONAS
++/* hakios: a group the credential has already: its real, effective or saved group, or one of its list */
++static bool
++spawn_persona_gid_held(posix_cred_t pcred, gid_t gid)
++{
++	if (gid == pcred->cr_rgid || gid == pcred->cr_svgid) {
++		return true;
++	}
++	for (unsigned i = 0; i < pcred->cr_ngroups && i < NGROUPS; i++) {
++		if (pcred->cr_groups[i] == gid) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/*
++ * hakios: whether the calling process is the package manager, Sileo, as the system has it: the program
++ * /Applications/Sileo.app/Sileo on a read-only volume (the system's, where no one but root puts files). Sileo
++ * does everything to the system as root by spawning into a persona with uid 0 (mkdir, mv, chown, rm, apt, dpkg:
++ * its APTWrapper and file helpers); the check below refuses that to every other non-root program. (2026-11-24:
++ * without this every such spawn failed with EPERM, the package lists never reached apt's directories, and a
++ * package Sileo had downloaded went back to "Queued".)
++ */
++static bool
++spawn_persona_package_manager(void)
++{
++	proc_t p = current_proc();
++	vnode_t vp = p != PROC_NULL ? p->p_textvp : NULLVP;
++	char path[MAXPATHLEN];
++	int len = sizeof(path);
++
++	if (vp == NULLVP || strncmp(p->p_comm, "Sileo", sizeof(p->p_comm)) != 0 || !vnode_vfsisrdonly(vp)) {
++		return false;
++	}
++	if (vn_getpath(vp, path, &len) != 0) {
++		return false;
++	}
++	return strcmp(path, "/Applications/Sileo.app/Sileo") == 0;
++}
++
+ static int
+ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+ {
+@@ -3970,28 +4162,75 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+ 	struct persona *persona = NULL;
+ 	kauth_cred_t mycred = kauth_cred_get();
+ 
+-	if (!IOCurrentTaskHasEntitlement( PERSONA_MGMT_ENTITLEMENT)) {
+-		return EPERM;
+-	}
+-
++	/*
++	 * hakios: do not require PERSONA_MGMT_ENTITLEMENT -- nothing is signed here and AMFI is a
++	 * stub, so no task carries it, yet ordinary programs (and package managers like Sileo, which
++	 * becomes root by spawning into persona 99) depend on persona spawns.  The uid/gid-0 check
++	 * below still keeps a non-root caller from gaining root this way.
++	 */
+ 	if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
+ 		if (px_persona->pspi_ngroups > NGROUPS_MAX) {
+ 			return EINVAL;
+ 		}
+ 	}
+ 
+-	persona = persona_lookup(px_persona->pspi_id);
+-	if (!persona) {
+-		return ESRCH;
++	/* hakios: the package manager may spawn as whom it asks, root included (see spawn_persona_package_manager) */
++	if (spawn_persona_package_manager()) {
++		return 0;
+ 	}
+ 
++	persona = persona_lookup(px_persona->pspi_id);
++	/* hakios: no personas exist in this port; a missing one is not an error (see spawn_persona_adopt) */
++
+ 	// non-root process should not be allowed to set persona with uid/gid 0
+ 	if (!kauth_cred_issuser(mycred) &&
+ 	    (px_persona->pspi_uid == 0 || px_persona->pspi_gid == 0)) {
+ 		error = EPERM;
+ 	}
++	/*
++	 * hakios: nor with group 0 among its groups, or a group membership uid of 0: with the entitlement check gone that
++	 * was the way left round the check above (wheel's files, root's group list)
++	 */
++	if (!kauth_cred_issuser(mycred) && (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS)) {
++		if (px_persona->pspi_gmuid == 0) {
++			error = EPERM;
++		}
++		for (unsigned i = 0; i < px_persona->pspi_ngroups && i < NGROUPS_MAX; i++) {
++			if (px_persona->pspi_groups[i] == 0) {
++				error = EPERM;
++			}
++		}
++	}
++	/*
++	 * hakios: and no identity it has not got, as setuid(), setgid() and setgroups() keep it: any other uid, gid,
++	 * group or group-membership uid is somebody else's (a daemon's files, its processes to signal, operator's disks)
++	 */
++	if (!kauth_cred_issuser(mycred)) {
++		posix_cred_t pcred = posix_cred_get(mycred);
++
++		if ((px_persona->pspi_flags & POSIX_SPAWN_PERSONA_UID) && px_persona->pspi_uid != pcred->cr_ruid &&
++		    px_persona->pspi_uid != pcred->cr_uid && px_persona->pspi_uid != pcred->cr_svuid) {
++			error = EPERM;
++		}
++		if ((px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GID) && !spawn_persona_gid_held(pcred, px_persona->pspi_gid)) {
++			error = EPERM;
++		}
++		if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
++			if (px_persona->pspi_gmuid != KAUTH_UID_NONE && px_persona->pspi_gmuid != pcred->cr_gmuid &&
++			    px_persona->pspi_gmuid != pcred->cr_ruid && px_persona->pspi_gmuid != pcred->cr_uid) {
++				error = EPERM;
++			}
++			for (unsigned i = 0; i < px_persona->pspi_ngroups && i < NGROUPS_MAX; i++) {
++				if (!spawn_persona_gid_held(pcred, px_persona->pspi_groups[i])) {
++					error = EPERM;
++				}
++			}
++		}
++	}
+ 
+-	persona_put(persona);
++	if (persona) {
++		persona_put(persona);
++	}
+ 	return error;
+ }
+ 
+@@ -4038,7 +4277,36 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
+ 	 */
+ 	persona = persona_lookup(px_persona->pspi_id);
+ 	if (!persona) {
+-		return ESRCH;
++		/*
++		 * hakios: no personas exist in this port, so persona_lookup() fails for everyone.
++		 * What a caller asking for a persona actually wants is its credential (uid/gid/groups),
++		 * not the persona object -- so apply that credential directly to the process instead of
++		 * failing the spawn with ESRCH (which left callers such as a package manager waiting
++		 * forever for a child that was never started).
++		 *
++		 * The count of processes per real uid follows the credential, as persona_proc_adopt()
++		 * and setuid() keep it: fork1() counted the new process under the parent's uid
++		 * (mobile's), and its exit takes it off under the one it has then (root's). Without
++		 * that, every program a package manager runs as root takes one away from root's count
++		 * that was never given, and a few dozen of them (Sileo's mv, cp, rm, apt, dpkg) bring it
++		 * to nothing: the next of root's processes to exit panics the kernel ("chgproccnt: lost
++		 * user"), as it did on iOS 16.5.
++		 */
++		__block uid_t old_ruid = KAUTH_UID_NONE;
++		__block uid_t new_ruid = KAUTH_UID_NONE;
++		bool changed = kauth_cred_proc_update(p, PROC_SETTOKEN_SETUGID,
++		    ^bool (kauth_cred_t parent, kauth_cred_t model) {
++			bool did = kauth_cred_model_setpersona(model, px_persona);
++
++			old_ruid = posix_cred_get(parent)->cr_ruid;
++			new_ruid = posix_cred_get(model)->cr_ruid;
++			return did;
++		});
++		if (changed && old_ruid != new_ruid && old_ruid != KAUTH_UID_NONE && new_ruid != KAUTH_UID_NONE) {
++			(void)chgproccnt(new_ruid, 1);
++			(void)chgproccnt(old_ruid, -1);
++		}
++		return 0;
+ 	}
+ 
+ 	return persona_proc_adopt(p, persona,
+@@ -4333,6 +4601,7 @@ int
+ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ {
+ 	proc_t p = ap;
++	int hk_stage = 0;       /* hakios: which step a failed spawn stopped at (see bad:) */
+ 	user_addr_t pid = uap->pid;
+ 	int ival[2];            /* dummy retval for setpgid() */
+ 	char *subsystem_root_path = NULL;
+@@ -4452,6 +4721,28 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
+ 				goto bad;
+ 			}
++			/*
++			 * hakios: Darwin 27's libsystem_kernel puts 8 bytes of new fields after psa_sec_flags
++			 * (a uint32_t at 0xac, a byte at 0xb0) and passes attr_size 0x100, not this kernel's
++			 * 0xf8. The fields after them sit 8 bytes further on: crash count and throttle timeout
++			 * at 0xb4, kqworkloop soft and hard limits at 0xbc, conclave memory limit at 0xc4
++			 * (posix_spawnattr_set_crash_count_np / _set_kqworklooplimit_ext /
++			 * _set_conclavememlimit_ext of 24B119). Read as this kernel's layout, launchd's crash
++			 * count became a kqworkloop limit and logd was killed at its second workloop, over and
++			 * over. The two new fields mean nothing to this kernel and are not kept.
++			 */
++			if (px_args.attr_size == PSA_DARWIN27_SIZE && IS_64BIT_PROCESS(p)) {
++				uint32_t tail[5];
++
++				if ((error = copyin(px_args.attrp + PSA_DARWIN27_TAIL, tail, sizeof(tail))) != 0) {
++					goto bad;
++				}
++				px_sa.psa_crash_count = tail[0];
++				px_sa.psa_throttle_timeout = tail[1];
++				px_sa.psa_kqworkloop_soft_limit = tail[2];
++				px_sa.psa_kqworkloop_hard_limit = tail[3];
++				px_sa.psa_conclave_mem_limit = tail[4];
++			}
+ 
+ 			imgp->ip_px_sa = &px_sa;
+ 		}
+@@ -4891,6 +5182,7 @@ do_fork1:
+ 		struct kaudit_record *save_uu_ar = uthread->uu_ar;
+ 		uthread->uu_ar = NULL;
+ #endif
++		hk_stage = 1;
+ 		error = exec_handle_file_actions(imgp,
+ 		    imgp->ip_px_sa != NULL ? px_sa.psa_flags : 0);
+ #if CONFIG_AUDIT
+@@ -4912,6 +5204,7 @@ do_fork1:
+ 		struct kaudit_record *save_uu_ar = uthread->uu_ar;
+ 		uthread->uu_ar = NULL;
+ #endif
++		hk_stage = 2;
+ 		error = exec_handle_port_actions(imgp, &port_actions);
+ #if CONFIG_AUDIT
+ 		/* Restore the AUE_POSIX_SPAWN audit record. */
+@@ -4953,6 +5246,7 @@ do_fork1:
+ 				goto bad;
+ 			}
+ 
++			hk_stage = 3;
+ 			error = spawn_posix_cred_adopt(p, imgp->ip_px_pcred_info);
+ 			if (error != 0) {
+ 				goto bad;
+@@ -4974,6 +5268,7 @@ do_fork1:
+ 			 * to ensure that the new persona has access to the image/file
+ 			 * being executed.
+ 			 */
++			hk_stage = 4;
+ 			error = spawn_persona_adopt(p, imgp->ip_px_persona);
+ 			if (error != 0) {
+ 				goto bad;
+@@ -5052,6 +5347,7 @@ do_fork1:
+ 
+ #if MAC_SPAWN   /* XXX */
+ 	if (uap->mac_p != USER_ADDR_NULL) {
++		hk_stage = 5;
+ 		error = mac_execve_enter(uap->mac_p, imgp);
+ 		if (error) {
+ 			goto bad;
+@@ -5063,6 +5359,7 @@ do_fork1:
+ 	 * Warning: If activation failed after point of no return, it returns error
+ 	 * as 0 and pretends the call succeeded.
+ 	 */
++	hk_stage = 6;
+ 	error = exec_activate_image(imgp);
+ #if defined(HAS_APPLE_PAC)
+ 	const uint8_t disable_user_jop = imgp->ip_flags & IMGPF_NOJOP ? TRUE : FALSE;
+@@ -5219,6 +5516,10 @@ bad_px_sa:
+ 	}
+ 
+ bad:
++	if ((error == EACCES || error == EPERM) && exec_failure_logged()) {
++		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: posix_spawn %s: error %d at stage %d (uid %d)\n",
++		    imgp && imgp->ip_strings ? imgp->ip_strings : "?", error, hk_stage, kauth_getuid()); loader_log_line(hk_line); }
++	}
+ 
+ 	if (error == 0) {
+ 		/* reset delay idle sleep status if set */
+@@ -5282,6 +5583,7 @@ bad:
+ 
+ 		/* Set task exception ports now that we can check entitlements */
+ 		if (imgp->ip_px_spa != NULL) {
++			hk_stage = 7;
+ 			error = exec_handle_exception_port_actions(imgp, &port_actions);
+ 		}
+ 
+@@ -5325,8 +5627,11 @@ bad:
+ 				memlimit_options &= ~MEMLIMIT_INACTIVE_FATAL;
+ 				memlimit_active = -1;
+ 			}
++			memory_floor_given(p, &memlimit_active, &memlimit_inactive);
+ 			memorystatus_set_memlimits(p, memlimit_active, memlimit_inactive,
+ 			    memlimit_options);
++		} else {
++			memory_floor_kept(p);
+ 		}
+ 
+ 		/* Has jetsam relaunch behavior? */
+@@ -5358,6 +5663,7 @@ bad:
+ 			task_set_thread_limit(new_task, (uint16_t)px_sa.psa_thread_limit);
+ 		}
+ 		if (error == 0 && imgp->ip_px_sa != NULL && px_sa.psa_conclave_mem_limit > 0) {
++			hk_stage = 8;
+ 			error = task_set_conclave_mem_limit_internal(new_task, px_sa.psa_conclave_mem_limit);
+ 		}
+ 
+@@ -5411,6 +5717,7 @@ bad:
+ 		 * exec_activate_image because task_bank_init checks entitlements that
+ 		 * aren't loaded until subsequent calls (including exec_resettextvp).
+ 		 */
++		hk_stage = 9;
+ 		error = proc_transstart(p, 0, 0);
+ 
+ 		if (error == 0) {
+@@ -5473,6 +5780,7 @@ bad:
+ 	if (error == 0 && imgp->ip_px_sa != NULL) {
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+ 
++		hk_stage = 10;
+ 		error = exec_handle_spawnattr_policy(p, imgp->ip_new_thread, psa->psa_apptype, psa->psa_qos_clamp,
+ 		    psa->psa_darwin_role, &port_actions);
+ 	}
+@@ -5537,6 +5845,7 @@ bad:
+ 	 * fire.
+ 	 */
+ 	if (error == 0) {
++		hk_stage = 12;
+ 		error = process_signature(p, imgp);
+ 
+ 		/*
+@@ -5765,6 +6074,9 @@ bad:
+ #endif
+ 
+ 	assert(spawn_no_exec || exec_failure_reason == NULL);
++	if ((error == EACCES || error == EPERM) && exec_failure_logged()) {
++		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: posix_spawn returns %d, last stage %d (uid %d)\n", error, hk_stage, kauth_getuid()); loader_log_line(hk_line); }
++	}
+ 	return error;
+ }
+ 
+@@ -6724,16 +7036,213 @@ bad:
+  * Note:	The argument and environment vectors are user space pointers
+  *		to arrays of user space pointers.
+  */
++/*
++ * Bring-up aid: the sysctl kern.exec_inject holds "LIBRARY NAME NAME ..."; every program
++ * whose file name is one of the NAMEs is started with DYLD_INSERT_LIBRARIES=LIBRARY in its
++ * environment, so that dyld loads our library into it. Several such groups may follow each
++ * other, separated by ";". A program named in more than one group gets every one of those
++ * libraries, joined with ":" in the one DYLD_INSERT_LIBRARIES, so SpringBoard can carry both
++ * our window-server library and the tweak loader. launchd refuses to pass DYLD_ variables
++ * from a job description, which is why the kernel adds this one. Set once by our init (from
++ * etc/inject.conf) before it hands over to launchd. 4 KB, as init reads it: at 512 bytes a longer
++ * file was refused whole (EINVAL), no library went into any program, and without the backlight one
++ * SpringBoard died over and over.
++ *
++ * (2026-12-17, tweaks for every application) Two more kinds of word after the LIBRARY:
++ *   /PART   a piece of a path: every program whose path has PART in it, e.g. /containers/Bundle/Application/ for
++ *           the applications installed from the App Store or from an IPA, whatever their names. The path is
++ *           looked for both as the program was asked for (exec_save_path) and as the lookup found it, links
++ *           followed (/var/jb/Applications/... is /private/preboot/jb-rw/procursus/Applications/... there).
++ *   !NAME   never the program of that file name, even where a path word takes it (one application left out).
++ * An older kernel takes either as a name no program has: nothing is inserted where it is not understood.
++ */
++static char exec_inject_conf[16384];   /* (12-08: 16 KB; init reads as much, all206's file was 4103 bytes) */
++SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
++    "LIBRARY NAME|/PATHPART|!NAME... [; LIBRARY ...]: programs started with the library inserted");
++
++/* Has the path (at most max bytes, or NULL) the piece part[0..partlen) in it? */
++static bool
++exec_inject_path_has(const char *path, size_t max, const char *part, size_t partlen)
++{
++	size_t len;
++
++	if (path == NULL || partlen == 0) {
++		return false;
++	}
++	len = strnlen(path, max);
++	for (size_t i = 0; i + partlen <= len; i++) {
++		if (path[i] == part[0] && strncmp(path + i, part, partlen) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++exec_inject_env(struct image_params *imgp, char *env, size_t size)
++{
++	const char *name, *p = exec_inject_conf;
++	const char *asked = NULL, *found;
++	size_t namelen, used, foundmax;
++	bool any = false;
++
++	/*
++	 * (2026-12-11 calls cleanup) as before sip7: callservicesd's "missing" library of 12-10 was a hole in the fetched log
++	 * (it keeps head and tail), not a start without a name lookup; the sip7/sip8 fallbacks and name-check line are gone.
++	 */
++	if (*p == 0 || imgp->ip_ndp == NULL) {
++		return false;
++	}
++	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
++	/* (the two paths of a path word: as asked for, at the start of the strings, and as found by the lookup) */
++	if (imgp->ip_strings != NULL && strncmp(imgp->ip_strings, EXECUTABLE_KEY, strlen(EXECUTABLE_KEY)) == 0) {
++		asked = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	}
++	found = imgp->ip_ndp->ni_cnd.cn_pnbuf;
++	foundmax = found != NULL ? (size_t)imgp->ip_ndp->ni_cnd.cn_pnlen : 0;
++	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
++	while (*p != 0) {
++		const char *library;
++		size_t liblen;
++		bool matched = false, excluded = false;
++
++		while (*p == ' ' || *p == ';') {
++			p++;
++		}
++		library = p;
++		while (*p != 0 && *p != ' ' && *p != ';') {
++			p++;
++		}
++		liblen = (size_t)(p - library);
++		while (*p == ' ') {
++			const char *word = ++p;
++			size_t wordlen;
++
++			while (*p != 0 && *p != ' ' && *p != ';') {
++				p++;
++			}
++			wordlen = (size_t)(p - word);
++			if (wordlen == 0 || liblen == 0 || namelen == 0) {
++				continue;
++			}
++			if (word[0] == '!') {
++				if (wordlen - 1 == namelen && strncmp(word + 1, name, namelen) == 0) {
++					excluded = true;        /* this program never gets this group's library */
++				}
++			} else if (word[0] == '/') {
++				if (!matched && (exec_inject_path_has(asked, MAXPATHLEN, word, wordlen) ||
++				    exec_inject_path_has(found, foundmax, word, wordlen))) {
++					matched = true;         /* a program under that path */
++				}
++			} else if (!matched && wordlen == namelen && strncmp(word, name, namelen) == 0) {
++				matched = true;         /* this group names this program; its library is added once */
++			}
++		}
++		if (matched && !excluded && liblen != 0 && used + 1 + liblen < size) {
++			if (any) {
++				env[used++] = ':';      /* dyld takes several libraries separated by ":" */
++			}
++			memcpy(env + used, library, liblen);
++			used += liblen;
++			env[used] = 0;
++			any = true;
++		}
++	}
++	{
++		/*
++		 * (2026-12-06, Wi-Fi join sheet) boot-arg oslog=NAME: that one program also gets libhakios-oslog (its own
++		 * os_log on the console) with no system image change -- inject.conf lives in the image. Daemons only.
++		 */
++		static const char oslog_lib[] = "/hakios/lib/libhakios-oslog.dylib";
++		char want[64];
++
++		if (PE_parse_boot_argn("oslog", want, sizeof(want)) && strlen(want) == namelen &&
++		    strncmp(want, name, namelen) == 0 && used + 1 + sizeof(oslog_lib) < size) {
++			if (any) {
++				env[used++] = ':';
++			}
++			memcpy(env + used, oslog_lib, sizeof(oslog_lib));
++			used += sizeof(oslog_lib) - 1;
++			any = true;
++		}
++	}
++	return any;
++}
++
++/*
++ * Boot-arg exec_deny=NAME[,NAME...] (default "PerfPowerServices"): programs of those file names are not started
++ * (EPERM). Darwin 26's power log spun one core at 100 % from boot to the end of every run, saying nothing, with the cores at
++ * 102-105 C; launchd starts it on demand for a Mach service, from a definition outside the image's job list (g2k48), so it
++ * is refused here. exec_deny= (empty): nothing refused.
++ */
++static TUNABLE_STR(exec_deny_names, 128, "exec_deny", "PerfPowerServices");
++
++static bool
++exec_denied(struct image_params *imgp)
++{
++	const char *name, *p = exec_deny_names;
++	size_t namelen;
++
++	if (imgp->ip_ndp == NULL) {
++		return false;
++	}
++	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
++	/* Boot-arg exec_log=NAME: the whole path each program of that file name is started from (which binary runs) */
++	{
++		static char log_name[32];
++		static int log_read;
++		static uint32_t logged;
++
++		if (!log_read) {
++			log_read = 1;
++			(void)PE_parse_boot_arg_str("exec_log", log_name, sizeof(log_name));
++		}
++		if (log_name[0] != 0 && strlen(log_name) == namelen && strncmp(log_name, name, namelen) == 0 && logged++ < 16) {
++			printf("exec: %s started from %s\n", log_name,
++			    imgp->ip_ndp->ni_cnd.cn_pnbuf != NULL ? imgp->ip_ndp->ni_cnd.cn_pnbuf : "(no path)");
++		}
++	}
++	if (*p == 0) {
++		return false;
++	}
++	while (*p != 0) {
++		const char *word = p;
++
++		while (*p != 0 && *p != ',') {
++			p++;
++		}
++		if ((size_t)(p - word) == namelen && strncmp(word, name, namelen) == 0) {
++			static uint32_t said;
++
++			if (said++ < 8) {
++				printf("exec: %.*s refused (boot-arg exec_deny)\n", (int)namelen, name);
++			}
++			return true;
++		}
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return false;
++}
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+ {
++	char            inject_env[1024];       /* (12-08: 512 left libhakios-followup out of Preferences, 516 needed) */
+ 	int error = 0;
+ 	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
+ 	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
+ 	user_addr_t     argv = imgp->ip_user_argv;
+ 	user_addr_t     envv = imgp->ip_user_envv;
+ 
++	if (exec_denied(imgp)) {
++		return EPERM;
++	}
++
+ 	/*
+ 	 * Adjust space reserved for the path name by however much padding it
+ 	 * needs. Doing this here since we didn't know if this would be a 32-
+@@ -6897,6 +7406,114 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++	/*
++	 * Boot-arg exec_env=NAME:VAR=VALUE: one more environment variable for the programs of that file name -- for
++	 * jobs whose definition is on the system image and cannot be changed from ours (bluetoothd's BT_HCI_TRANSPORT=H4:
++	 * launchd took /usr/sbin/bluetoothd and its own job file whatever our LaunchDaemons said, run w81n1)
++	 */
++	{
++		static char rule[160];
++		static int rule_read;
++		const char *colon, *name;
++		bool named = false;
++
++		if (!rule_read) {
++			rule_read = 1;
++			(void)PE_parse_boot_arg_str("exec_env", rule, sizeof(rule));
++		}
++		colon = rule[0] != 0 ? strchr(rule, ':') : NULL;
++		/*
++		 * NAME[,NAME...]:VAR=VALUE[;VAR=VALUE...], '~' for a space (boot-args end at spaces). hakios: several
++		 * names, for one variable given to a group of programs (OS_ACTIVITY_DT_MODE=1 to the processes of
++		 * the wallpaper, within the 608 bytes of boot-args)
++		 */
++		for (name = rule; colon != NULL && imgp->ip_ndp != NULL && name < colon && !named;) {
++			const char *end = name;
++
++			while (end < colon && *end != ',') {
++				end++;
++			}
++			named = (size_t)(end - name) == imgp->ip_ndp->ni_cnd.cn_namelen &&
++			    strncmp(name, imgp->ip_ndp->ni_cnd.cn_nameptr, (size_t)(end - name)) == 0;
++			name = end + 1;
++		}
++		if (named) {
++			const char *v = colon + 1;
++
++			while (*v != 0) {
++				char one[96];
++				size_t n = 0;
++
++				while (v[n] != 0 && v[n] != ';' && n < sizeof(one) - 1) {
++					one[n] = v[n] == '~' ? ' ' : v[n];
++					n++;
++				}
++				one[n] = 0;
++				if (n != 0 && imgp->ip_argspace >= new_ptr_size &&
++				    exec_add_user_string(imgp, CAST_USER_ADDR_T(one), UIO_SYSSPACE, TRUE) == 0 && imgp->ip_argspace >= new_ptr_size) {
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++					printf("exec: %.*s gets %s (exec_env)\n", (int)imgp->ip_ndp->ni_cnd.cn_namelen,
++					    imgp->ip_ndp->ni_cnd.cn_nameptr, one);
++				}
++				v += n;
++				if (*v == ';') {
++					v++;
++				}
++			}
++		}
++	}
++	/* one more variable for the programs that get our library inside them (see exec_inject_env) */
++	if (exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
++		{
++			extern void loader_log_line(const char *line);
++			char line[160];
++
++			snprintf(line, sizeof(line), "exec: %.*s gets %s\n", (int)imgp->ip_ndp->ni_cnd.cn_namelen,
++			    imgp->ip_ndp->ni_cnd.cn_nameptr, inject_env);
++			loader_log_line(line);
++		}
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++		/* boot-arg inject_print=1: and dyld says what it loads (does it take our library?) */
++		{
++			uint32_t print = 0;
++
++			if (PE_parse_boot_argn("inject_print", &print, sizeof(print)) && print &&
++			    exec_add_user_string(imgp, CAST_USER_ADDR_T("DYLD_PRINT_LIBRARIES=1"), UIO_SYSSPACE, TRUE) == 0 &&
++			    imgp->ip_argspace >= new_ptr_size) {
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++			}
++		}
++	}
++	/* ... and one for everybody when the logs are wanted on the console (see exec_applog_path) */
++	if (exec_applog_oslog(imgp)) {
++		/* Darwin 26's libsystem_trace also wants ACTIVITY_LOG_STDERR (mkjobs.py's STDERR_LOG) */
++		static const char * const oslog_env[] = { "OS_ACTIVITY_DT_MODE=YES", "ACTIVITY_LOG_STDERR=1", "CFLOG_FORCE_STDERR=1" };
++
++		for (unsigned v = 0; v < sizeof(oslog_env) / sizeof(oslog_env[0]); v++) {
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(oslog_env[v]), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+@@ -7789,11 +8406,33 @@ handle_mac_transition:
+ 	 * Also, ensure we always see a modified identity version (rdar://129775819).
+ 	 */
+ 	int previous_pid_version = proc_get_ro(p)->p_idversion;
+-	int new_pid_version;
+-	do {
+-		new_pid_version = OSIncrementAtomic(&nextpidversion);
+-	} while (new_pid_version == previous_pid_version);
+-	proc_setpidversion(p, new_pid_version);
++	{
++		/*
++		 * (hakios) Except when xpcproxy becomes the service it was spawned for: then the process keeps
++		 * xpcproxy's identity version, as if launchd had spawned the service itself, which is what launchd
++		 * means by eliding xpcproxy ("service will attempt to elide xpcproxy"; here it spawns xpcproxy all
++		 * the same).  RunningBoard keeps the audit token of such a process from before the exec and never
++		 * takes the newer one: every entitlement check it made for it failed (SecTaskLoadEntitlements
++		 * error 3) and web processes got no assertions.  Boot-arg xpcproxy_idversion=1: a new version, as XNU.
++		 */
++		static TUNABLE(uint32_t, xpcproxy_idversion, "xpcproxy_idversion", 0);
++
++		/*
++		 * (and only xpcproxy as launchd spawns it: a name alone is anybody's -- a program copied to a file called
++		 * xpcproxy that execs a setuid or entitled one would keep its audit token through the exec). Every job of
++		 * launchd's has parent 1, applications too, so the parent alone is not enough either: the program leaving
++		 * (p_textvp is still its file here) must lie on a read-only volume, the system's, where no one but root puts
++		 * a file called xpcproxy.
++		 */
++		if (xpcproxy_idversion || strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) != 0 || proc_ppid(p) != 1 ||
++		    p->p_textvp == NULLVP || !vnode_vfsisrdonly(p->p_textvp)) {
++			int new_pid_version;
++			do {
++				new_pid_version = OSIncrementAtomic(&nextpidversion);
++			} while (new_pid_version == previous_pid_version);
++			proc_setpidversion(p, new_pid_version);
++		}
++	}
+ 	task_set_uniqueid(proc_task(p));
+ 
+ 	/*
+@@ -8767,6 +9406,11 @@ process_signature(proc_t p, struct image_params *imgp)
+ 	}
+ 
+ done:
++	if (error && exec_trace) {
++		printf("exectrace: %s[%d]: process_signature failed: %d (csflags 0x%x, mac %d, cs_error %d)\n",
++		    p->p_comm, proc_getpid(p), error, imgp->ip_csflags, imgp->ip_mac_return,
++		    signature_failure_reason != OS_REASON_NULL);
++	}
+ 	if (0 == error) {
+ 		/*
+ 		 * Update the new process's signature-dependent process state.
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1524,6 +1524,21 @@ abort_with_payload_internal(proc_t p,
+ 	if (abort_should_be_throttled(p, reason_namespace, internal_flags)) {
+ 		return EQFULL;
+ 	}
++	/* hakios: why a process gave up (dyld's halt() among them), in the loader's log ("exec: " is kept) */
++	{
++		extern void loader_log_line(const char *line);
++		char text[160] = "", line[240];
++		size_t got = 0;
++
++		if (reason_string != USER_ADDR_NULL) {
++			(void)copyinstr(reason_string, text, sizeof(text), &got);
++			/* a reason as long as text, or longer, is copied with no terminator (ENAMETOOLONG) */
++			text[sizeof(text) - 1] = 0;
++		}
++		snprintf(line, sizeof(line), "exec: abort by %s[%d], namespace %u code %#llx: %s\n", proc_best_name(p),
++		    proc_getpid(p), reason_namespace, reason_code, text);
++		loader_log_line(line);
++	}
+ 
+ 	KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
+ 	    proc_getpid(p), reason_namespace,
+@@ -1647,6 +1662,17 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++	/* hakios: an exit by a signal with a reason (a guard exception, code signing...) says which */
++	if (WIFSIGNALED(rv) && exit_reason != OS_REASON_NULL && exit_reason->osr_namespace != 0) {
++		extern void loader_log_line(const char *line);
++		char line[200];
++
++		snprintf(line, sizeof(line), "exec: %s[%d] ends by signal %d, reason namespace %u code %#llx, from %p\n",
++		    proc_best_name(p), proc_getpid(p), WTERMSIG(rv), exit_reason->osr_namespace, exit_reason->osr_code,
++		    (void *)VM_KERNEL_UNSLIDE(__builtin_return_address(0)));
++		loader_log_line(line);
++	}
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -1043,7 +1043,7 @@ __options_closed_decl(memorystatus_policy_t, uint8_t, {
+ 
+ static memorystatus_policy_t memstat_policy_config = kPolicyDefault;
+ 
+-#define MEMSTAT_PAGE_SHORTAGE_THRESHOLD_MAX ((uint32_t)(atop_64(max_mem) / 2))
++#define MEMSTAT_PAGE_SHORTAGE_THRESHOLD_MAX ((uint32_t)(atop_64(memstat_memory_size) / 2)) /* hakios: sane_size, not max_mem (the RAM-disk image is not manageable memory) */
+ 
+ /*
+  * Jetsam Page Shortage Thresholds (PSTs):
+diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_internal.h
+--- a/bsd/kern/kern_memorystatus_internal.h
++++ b/bsd/kern/kern_memorystatus_internal.h
+@@ -277,7 +277,15 @@ memorystatus_action_t memorystatus_pick_action(jetsam_state_t state,
+     bool suspended_swappable_apps_remaining,
+     bool swappable_apps_remaining, int *jld_idle_kills);
+ 
+-#define MEMSTAT_PERCENT_TOTAL_PAGES(p) ((uint32_t)(p * atop_64(max_mem) / 100))
++/*
++ * hakios: the memory there is to manage.  max_mem is the kernel's whole memory window, and here
++ * more than half of it is the system image -- a RAM disk the kernel boots from, which is nobody's
++ * to use or give back.  Thresholds taken as a per-cent of max_mem had idle daemons (and soon the
++ * window server) jetsammed with a quarter of the usable memory still free.  sane_size leaves the
++ * image and the kernel out, so jetsam sizes itself to the memory processes can actually use.
++ */
++#define memstat_memory_size     sane_size
++#define MEMSTAT_PERCENT_TOTAL_PAGES(p) ((uint32_t)(p * atop_64(memstat_memory_size) / 100))
+ 
+ /*
+  * Take a (redacted) zprint snapshot along with the jetsam snapshot.
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1159,6 +1159,27 @@ name2oid(char *name, int *oid, size_t *len)
+ 	return ENOENT;
+ }
+ 
++/*
++ * hakios: boot-arg trace_sysctl=1 logs the names a process asks for that this kernel has not got
++ * ("sysctl: launchd[1] has no security.mac.foo"), the first 300 of them: a newer userland than the
++ * kernel looks up sysctls the kernel never had, and often abort()s on the answer.
++ */
++static void
++sysctl_trace_missing(const char *name)
++{
++	static int enabled = -1;
++	static uint32_t lines;
++	int on = 0;
++
++	if (enabled < 0) {
++		enabled = PE_parse_boot_argn("trace_sysctl", &on, sizeof(on)) && on != 0;
++	}
++	if (!enabled || os_atomic_inc_orig(&lines, relaxed) >= 300) {
++		return;
++	}
++	printf("sysctl: %s[%d] has no %s\n", proc_best_name(current_proc()), proc_pid(current_proc()), name);
++}
++
+ /*
+  * sysctl_sysctl_name2oid
+  *
+@@ -1234,6 +1255,9 @@ sysctl_sysctl_name2oid(__unused struct sysctl_oid *oidp, __unused void *arg1,
+ 	error = name2oid(p, oid, &len);
+ 	lck_rw_done(&sysctl_geometry_lock);
+ 
++	if (error) {
++		sysctl_trace_missing(p);
++	}
+ 	kfree_data(p, req->newlen + 1);
+ 
+ 	if (error) {
+@@ -1753,6 +1777,7 @@ sysctl_root(boolean_t from_kernel, boolean_t string_is_canonical,
+ 		/* namestring is actually canonical, name/namelen needs to be populated */
+ 		error = name2oid(namestring, name, &namelen);
+ 		if (error) {
++			sysctl_trace_missing(namestring);
+ 			goto err;
+ 		}
+ 	}
+diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
+--- a/bsd/kern/kern_priv.c
++++ b/bsd/kern/kern_priv.c
+@@ -82,6 +82,19 @@ priv_check_cred(kauth_cred_t cred, int priv, int flags)
+ #endif
+ 	int error;
+ 
++	/*
++	 * hakios: nothing is signed here and no process carries an entitlement (AMFI is a stub), so
++	 * every privilege that an entitlement would answer for is refused -- and Darwin leans on one of
++	 * them for ordinary work. A daemon that goes to the network on behalf of an application
++	 * (trustd checking the certificate for whoever opened the connection, nsurlsessiond carrying
++	 * out its downloads) describes the connection to NECP as delegated, and without this
++	 * privilege the kernel refuses it with EPERM: the download then never starts and never fails.
++	 * These daemons run as mobile, so the "root gets everything" rule below does not reach them.
++	 */
++	if (priv == PRIV_NET_PRIVILEGED_SOCKET_DELEGATE) {
++		return 0;
++	}
++
+ 	/*
+ 	 * We first evaluate policies that may deny the granting of
+ 	 * privilege unilaterally.
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -1107,6 +1107,14 @@ __pthread_kill(__unused proc_t p, struct __pthread_kill_args *uap,
+ 	thread_t target_act;
+ 	int error = 0;
+ 	int signum = uap->sig;
++
++#if defined(__arm64__)
++	if (signum == SIGABRT) {
++		extern void user_abort_trace(void);
++
++		user_abort_trace();             /* no crash reporter here: this is where an abort() gets recorded */
++	}
++#endif
+ 	struct uthread *uth;
+ 
+ 	target_act = (thread_t)port_name_to_thread(uap->thread_port,
+@@ -1610,6 +1618,11 @@ terminate_with_payload_internal(struct proc *cur_proc, int target_pid, uint32_t
+ 		 */
+ 		psignal_thread_with_reason(target_proc, current_thread(), SIGKILL, signal_reason);
+ 	} else {
++		/* hakios: a watchdog's kill (runningboardd, 0x8badf00d): where the process hangs, in the log first */
++		if (reason_namespace == 10 && reason_code == 0x8badf00d) {
++			extern void hk_stack_watchdog(task_t task);
++			hk_stack_watchdog(proc_task(target_proc));
++		}
+ 		psignal_with_reason(target_proc, SIGKILL, signal_reason);
+ 	}
+ 
+@@ -2047,6 +2060,88 @@ build_signal_reason(int signum, const char *procname)
+  *
+  * Other ignored signals are discarded immediately.
+  */
++/*
++ * hakios (2026-12-06, Call of Duty: "SIGKILL to cod[1959] from cod[1959]", no reason): a process that kills ITSELF says
++ * nothing about why -- anti-cheat code typically does. Where the call came from, for the loader's log: the calling thread's
++ * user stack (pc + frame-pointer walk), each address with the file mapped there and its offset in that file
++ * ("exec: self-kill #N at ADDR = PATH +0xOFF"), and where the shared cache starts (for addresses in it: offset from it).
++ */
++#include <kern/backtrace.h>
++#include <machine/machine_routines.h>
++#include <sys/bsdtask_info.h>
++#include <sys/vnode.h>
++extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *shared_region, mach_vm_offset_t *start_address);
++extern void loader_log_line(const char *line);
++
++static void
++hakios_self_kill_trace(proc_t p, int flavor)
++{
++	uintptr_t bt[24];
++	struct backtrace_user_info info = BTUINFO_INIT;
++	unsigned int n, i;
++	char line[256];
++	mach_vm_offset_t cache = 0;
++	task_t task = proc_task(p);
++	vm_shared_region_t sr;
++	char *path;
++
++	if (ml_at_interrupt_context() || !ml_get_interrupts_enabled() || (flavor & PSIG_LOCKED) || task == TASK_NULL ||
++	    current_task() != task) {
++		return;
++	}
++	n = backtrace_user(bt, sizeof(bt) / sizeof(bt[0]), NULL, &info);
++	sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		(void)vm_shared_region_start_address(sr, &cache);
++		vm_shared_region_deallocate(sr);
++	}
++	snprintf(line, sizeof(line), "exec: self-kill of %s[%d]: %u frames (error %d), flavor %#x, shared cache at %#llx\n",
++	    proc_best_name(p), proc_getpid(p), n, info.btui_error, flavor, (unsigned long long)cache);
++	loader_log_line(line);
++	path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	for (i = 0; i < n; i++) {
++		struct proc_regioninfo_internal ri;
++		uintptr_t vnodeaddr = 0;
++		uint32_t vid = 0;
++		bool found = false;
++
++		bzero(&ri, sizeof(ri));
++		if (path != NULL) {
++			path[0] = 0;
++		}
++		if (fill_procregioninfo(task, bt[i], &ri, &vnodeaddr, &vid) != 0 && ri.pri_address <= bt[i] &&
++		    bt[i] < ri.pri_address + ri.pri_size) {
++			found = true;
++			if (vnodeaddr != 0 && path != NULL) {
++				vnode_t vp = (vnode_t)vnodeaddr;
++
++				if (vnode_getwithvid(vp, vid) == 0) {
++					int len = MAXPATHLEN;
++
++					vn_getpath(vp, path, &len);
++					path[MAXPATHLEN - 1] = 0;
++					vnode_put(vp);
++				}
++			}
++		}
++		if (found && path != NULL && path[0] != 0) {
++			snprintf(line, sizeof(line), "exec: self-kill #%u at %#lx = %s +%#llx\n", i, (unsigned long)bt[i], path,
++			    (unsigned long long)(bt[i] - ri.pri_address + ri.pri_offset));
++		} else if (cache != 0 && bt[i] >= cache && bt[i] < cache + 0x200000000ULL) {
++			snprintf(line, sizeof(line), "exec: self-kill #%u at %#lx = shared cache +%#llx\n", i, (unsigned long)bt[i],
++			    (unsigned long long)(bt[i] - cache));
++		} else {
++			snprintf(line, sizeof(line), "exec: self-kill #%u at %#lx = %s (region %#llx+%#llx, tag %u, offset %#llx)\n", i,
++			    (unsigned long)bt[i], found ? "no file" : "not mapped", (unsigned long long)ri.pri_address,
++			    (unsigned long long)ri.pri_size, ri.pri_user_tag, (unsigned long long)ri.pri_offset);
++		}
++		loader_log_line(line);
++	}
++	if (path != NULL) {
++		kfree_data(path, MAXPATHLEN);
++	}
++}
++
+ static void
+ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum, os_reason_t signal_reason)
+ {
+@@ -2064,6 +2159,21 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+ 	char                    *launchd_exit_reason_desc = NULL;
+ 	boolean_t               update_thread_policy = FALSE;
+ 
++	/* hakios: who is killed, by whom and why: a SIGKILL otherwise leaves no word ("exec: " is kept) */
++	if ((signum == SIGKILL || signum == SIGTERM) && p != PROC_NULL) {   /* (12-10 prof3: SIGTERM too) */
++		char line[200];
++		proc_t self = current_proc();
++
++		snprintf(line, sizeof(line), "exec: %s to %s[%d] from %s[%d], reason namespace %u code %#llx\n",
++		    signum == SIGKILL ? "SIGKILL" : "SIGTERM",
++		    proc_best_name(p), proc_getpid(p), self ? proc_best_name(self) : "?", self ? proc_getpid(self) : -1,
++		    signal_reason ? signal_reason->osr_namespace : 0, signal_reason ? signal_reason->osr_code : 0ull);
++		loader_log_line(line);
++		if (signum == SIGKILL && self == p && self != kernproc) {
++			hakios_self_kill_trace(p, flavor);
++		}
++	}
++
+ 	if ((u_int)signum >= NSIG || signum == 0) {
+ 		panic("psignal: bad signal number %d", signum);
+ 	}
+@@ -3111,6 +3221,14 @@ postsig_locked(int signum)
+ 			p->p_sigacts.ps_sig = signum;
+ 			proc_signalend(p, 1);
+ 			proc_unlock(p);
++			{
++				/*
++				 * hakios: see loader_return.c. After the proc lock is let go of: the report reads the process's memory,
++				 * and a page it waits for under memory pressure would hold jetsam's exit of this very process behind it.
++				 */
++				extern void hk_crash_report(const char *name, int pid, int sig);
++				hk_crash_report(p->p_comm, proc_getpid(p), signum);
++			}
+ #if CONFIG_COREDUMP || CONFIG_UCOREDUMP
+ 			/*
+ 			 * For now, driver dumps are only performed by xnu.
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2358,10 +2358,25 @@ sysctl_sysctl_bootargs
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+ 	int error;
+-	char buf[BOOT_LINE_LENGTH];
++	char buf[1536];  /* (hakios 12-08: the line with the board's defaults, pexpert/arm/pe_bootargs.c HAKIOS_BOOTARGS_MAX) */
+ 
+-	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
+-	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
++	strlcpy(buf, PE_boot_args(), sizeof(buf));
++	/*
++	 * hakios: the root is a RAM disk (rd=mdN), and Darwin 26's launchd takes "rd=md0" in the boot-args
++	 * for the restore environment: it then runs only the restore boot tasks (no keybagd --init, no
++	 * usermanagerd --init, so no persona manifest and no personas) and every daemon that needs them
++	 * waits. The kernel has found its root already; user space is shown the line without that word.
++	 */
++	for (char *w = buf; (w = strnstr(w, "rd=md", (size_t)(buf + sizeof(buf) - w))) != NULL;) {
++		if (w == buf || w[-1] == ' ') {
++			while (*w != '\0' && *w != ' ') {
++				*w++ = ' ';
++			}
++		} else {
++			w++;
++		}
++	}
++	error = sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+ 	return error;
+ }
+ 
+diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
+--- a/bsd/kern/lockdown_mode.c
++++ b/bsd/kern/lockdown_mode.c
+@@ -40,6 +40,22 @@ int lockdown_mode_state = 0;
+ SYSCTL_DECL(_security_mac);
+ SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
+ 
++/*
++ * hakios: Darwin 27's libsystem_darwin os_lockdown_mode_enabled() reads this one, a 64-bit value
++ * (sysctlbyname into a uint64_t, enabled when it is 1), and abort()s when the name is not there:
++ * launchd died right after "Early boot complete". Same state as lockdown_mode_state.
++ */
++static int
++sysctl_lockdown_mode_state_public SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint64_t state = (uint64_t)(lockdown_mode_state != 0);
++
++	return SYSCTL_OUT(req, &state, sizeof(state));
++}
++SYSCTL_PROC(_security_mac, OID_AUTO, lockdown_mode_state_public, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_lockdown_mode_state_public, "Q", "Lockdown Mode state");
++
+ __startup_func
+ void
+ lockdown_mode_init(void)
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -3157,8 +3157,7 @@ ubc_cs_blob_allocate(
+ 			Z_WAITOK | Z_ZERO,
+ 			VM_KERN_MEMORY_SECURITY);
+ 
+-		assert(*blob_addr_p != 0);
+-		kr = KERN_SUCCESS;
++		kr = *blob_addr_p != 0 ? KERN_SUCCESS : KERN_RESOURCE_SHORTAGE;
+ 	}
+ 
+ 	if (kr == KERN_SUCCESS) {
+@@ -3954,6 +3953,28 @@ ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob)
+ static void
+ cs_blob_cleanup(struct cs_blob *blob)
+ {
++	/*
++	 * hakios: an entitlements object that is no kernel address (seen with the whole Darwin 26 system
++	 * read from the phone's storage: 0x0031e7c000000000, 0x0014980000000000 -- the vnode laundry
++	 * reclaiming a vnode, osobject_release() on it a data abort): this kernel's AMFI stand-in never
++	 * sets one, so something wrote over the blob. Say so with what else the blob holds, and leave
++	 * it alone instead of releasing it, until whatever writes over it is found.
++	 */
++	if (blob->csb_entitlements != NULL &&
++	    ((uintptr_t)blob->csb_entitlements >> 40) != ((uintptr_t)VM_MIN_KERNEL_ADDRESS >> 40)) {
++		extern void loader_log_line(const char *line);
++		static unsigned said;
++		char line[200];
++
++		if (said++ < 8) {
++			snprintf(line, sizeof(line), "hakios: crash cs_blob %p: entitlements %p (no kernel address), "
++			    "mem %p size %lu teamid %p flags %#x cpu %d\n", blob, blob->csb_entitlements,
++			    blob->csb_mem_kaddr, (unsigned long)blob->csb_mem_size, blob->csb_teamid, blob->csb_flags,
++			    cpu_number());
++			loader_log_line(line);
++		}
++		blob->csb_entitlements = NULL;
++	}
+ 	if (blob->csb_entitlements != NULL) {
+ 		amfi->OSEntitlements_invalidate(blob->csb_entitlements);
+ 		osobject_release(blob->csb_entitlements);
+diff --git a/bsd/sys/spawn_internal.h b/bsd/sys/spawn_internal.h
+--- a/bsd/sys/spawn_internal.h
++++ b/bsd/sys/spawn_internal.h
+@@ -275,6 +275,15 @@ typedef struct _posix_spawnattr {
+ 	char                                *psa_conclave_id;         /* conclave string */
+ } *_posix_spawnattr_t;
+ 
++/*
++ * hakios: Darwin 27's struct _posix_spawnattr (attr_size 0x100): the same as this one up to psa_sec_flags,
++ * then 8 bytes of fields this kernel has not got; psa_crash_count, psa_throttle_timeout,
++ * psa_kqworkloop_soft_limit, psa_kqworkloop_hard_limit and psa_conclave_mem_limit follow from 0xb4.
++ * posix_spawn() reads them from there (bsd/kern/kern_exec.c).
++ */
++#define PSA_DARWIN27_SIZE  0x100
++#define PSA_DARWIN27_TAIL  0xb4
++
+ /*
+  * Task Sec flags, psa_sec_flags
+  */
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -172,6 +172,27 @@ handle_ux_exception(thread_t                    thread,
+ 		}
+ 	}
+ 
++	/*
++	 * (hakios 12-09) a fault the process's OWN handler will catch (a game's crash reporter, CrashSight...): reported now,
++	 * on the faulting thread -- the report at death only sees the handler's re-raise. At most 3 per process.
++	 */
++	if (ux_signal != 0 && thread == current_thread() && (p->p_sigcatch & sigmask(ux_signal)) &&
++	    (ux_signal == SIGSEGV || ux_signal == SIGBUS || ux_signal == SIGILL || ux_signal == SIGTRAP)) {
++		extern void hk_crash_report(const char *name, int pid, int sig);
++		extern void loader_log_line(const char *line);
++		static int hk_caught_pid, hk_caught_n;
++		int pid = proc_getpid(p);
++
++		if (pid != hk_caught_pid) {
++			hk_caught_pid = pid;
++			hk_caught_n = 0;
++		}
++		if (hk_caught_n++ < 3) {
++			loader_log_line("hakios: caught fault (the app's own signal handler runs next):\n");
++			hk_crash_report(p->p_comm, pid, ux_signal);
++		}
++	}
++
+ 	/* Send signal to thread */
+ 	if (ux_signal != 0) {
+ 		ut->uu_exception = exception;
