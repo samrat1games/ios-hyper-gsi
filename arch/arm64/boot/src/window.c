@@ -127,7 +127,8 @@ choose_window(const struct payload_info *pi)
 	 * it as boot-arg lowdma=<address> (LOW_DMA_SIZE bytes).
 	 */
 	if (low_dma == 0) {
-		uint64_t at = 0xFFFFFFFFULL;
+		/* Avoid ever allocating across the payload (EDK2 may scrub pages on free_pages, destroying payload.bin) */
+		uint64_t at = (pay_lo > LOW_DMA_SIZE && pay_lo <= 0x100000000ULL) ? (pay_lo - 1) : 0xFFFFFFFFULL;
 		if (EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {
 			at = 0;
 		}

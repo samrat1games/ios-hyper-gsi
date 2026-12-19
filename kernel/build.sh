@@ -62,6 +62,25 @@ if [ ! -f "$FW" ]; then
 	log "stub $FW (no FocalTech firmware)"
 	focaltech_stub > "$FW"
 fi
+# SM8850 ADSP audio graph headers come from a phone's ACDB (ios-hyper-build.sh); emit empty stubs when building
+# without a phone dump (e.g. qemu-virt or generic GSI/VM builds) so the kernel compiles cleanly.
+adsp_graph_stub() {
+	local n=$1
+	printf 'static const uint32_t adsp_%s_graph_open[1] = { 0 };\n' "$n"
+	printf 'static const uint32_t adsp_%s_graph_cfg[1] = { 0 };\n' "$n"
+	printf 'static const struct { uint32_t subgraph, to, at, words; } adsp_%s_graph_parts[1] = { { 0, 0, 0, 0 } };\n' "$n"
+}
+for pair in "sm8850_adsp_graph.h:spk" "sm8850_adsp_graph_rec.h:rec"; do
+	f="$XNU_SRC/bsd/dev/board/${pair%%:*}"
+	if [ ! -f "$f" ]; then
+		log "stub $f (no phone ACDB audio graph)"
+		adsp_graph_stub "${pair##*:}" > "$f"
+	fi
+done
+if [ ! -f "$XNU_SRC/bsd/dev/board/sm8850_adsp_voice.h" ]; then
+	log "stub $XNU_SRC/bsd/dev/board/sm8850_adsp_voice.h (no phone ACDB voice graph)"
+	{ adsp_graph_stub vrx; adsp_graph_stub vtx; } > "$XNU_SRC/bsd/dev/board/sm8850_adsp_voice.h"
+fi
 # the board table: a row for every device package that is there now (arch/arm64/boot/dts/ of the repository and
 # HAKIOS_DEVICES). Made anew each build and put in the tree only when it differs, so that a build with
 # the same boards recompiles nothing for it.

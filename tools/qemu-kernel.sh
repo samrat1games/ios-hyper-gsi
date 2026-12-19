@@ -52,6 +52,8 @@
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 die() { echo "qemu-kernel: $*" >&2; exit 1; }
+rp_e() { python3 -c 'import os, sys; p = os.path.realpath(sys.argv[1]); sys.exit(1) if not os.path.exists(p) else print(p)' "$1"; }
+rp_m() { python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"; }
 # the emulator, its processor, memory and firmware: build.config.qemu (QEMU_BUILD_CONFIG: another file of the top)
 HAKIOS=$HERE
 export HAKIOS
@@ -61,30 +63,30 @@ until_text='Waiting on <dict|panic\(' seconds=300 screen='' log=$PWD/qemu-kernel
 with_devices=1 image='' identity=''
 while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	case $1 in
-	--image) image=$(realpath -e "$2") || exit 1; shift 2 ;;
+	--image) image=$(rp_e "$2") || exit 1; shift 2 ;;
 	--until) until_text=$2; shift 2 ;;
 	--seconds) seconds=$2; shift 2 ;;
-	--screen) screen=$(realpath -m "$2"); shift 2 ;;
+	--screen) screen=$(rp_m "$2"); shift 2 ;;
 	--type) typed=$2; shift 2 ;;
 	--after) after=$2; shift 2 ;;
-	--log) log=$(realpath -m "$2"); shift 2 ;;
+	--log) log=$(rp_m "$2"); shift 2 ;;
 	--boot-args) args=$2; shift 2 ;;
 	--defconfig) defconfig=$("$HERE/tools/defconfig.py" "$2") || exit 1; shift 2 ;;
-	--ramdisk) ramdisk=$(realpath -e "$2") || exit 1; shift 2 ;;
-	--identity) identity=$(realpath -e "$2") || exit 1; shift 2 ;;
-	--disk) disk=$(realpath -e "$2") || exit 1; shift 2 ;;
-	--disk-rw) disk=$(realpath -e "$2") || exit 1; disk_rw=1; shift 2 ;;   # (popsicle) writable, with virtio_blk_write=1
-	--audio) audio=$(realpath -m "$2"); shift 2 ;;
+	--ramdisk) ramdisk=$(rp_e "$2") || exit 1; shift 2 ;;
+	--identity) identity=$(rp_e "$2") || exit 1; shift 2 ;;
+	--disk) disk=$(rp_e "$2") || exit 1; shift 2 ;;
+	--disk-rw) disk=$(rp_e "$2") || exit 1; disk_rw=1; shift 2 ;;   # (popsicle) writable, with virtio_blk_write=1
+	--audio) audio=$(rp_m "$2"); shift 2 ;;
 	--cpus) cpus=$2; shift 2 ;;
 	--qemu) read -ra extra <<< "$2"; shift 2 ;;
 	--quiet) verbose=''; shift ;;
 	--no-devices) with_devices=''; shift ;;
 	--forward) forward=",hostfwd=tcp:127.0.0.1:${2%%:*}-:${2##*:}"; shift 2 ;;
 	--then) then=$2; shift 2 ;;
-	--monitor) monitor=$(realpath -m "$2"); shift 2 ;;
-	--qmp) qmp=$(realpath -m "$2"); shift 2 ;;
+	--monitor) monitor=$(rp_m "$2"); shift 2 ;;
+	--qmp) qmp=$(rp_m "$2"); shift 2 ;;
 	--interactive) interactive=1; shift ;;
-	--window) display=gtk; shift ;;
+	--window) if [ "$(uname -s)" = Darwin ]; then display=cocoa; else display=gtk; fi; shift ;;
 	*) die "unknown option $1 (the head of this file lists them)" ;;
 	esac
 done
@@ -108,7 +110,7 @@ if [ -n "$disk" ]; then
 	fi
 fi
 [ -z "$qmp" ] || devices+=(-qmp "unix:$qmp,server,nowait")
-[ -n "$image" ] || { kernel=$(realpath -e "$1") || exit 1; }
+[ -n "$image" ] || { kernel=$(rp_e "$1") || exit 1; }
 command -v "$QEMU" > /dev/null || die "no $QEMU (apt: qemu-system-arm; QEMU in build.config.qemu)"
 firmware=
 # shellcheck disable=SC2086  # (a list of places, one a word)
@@ -137,14 +139,14 @@ else
 	python3 "$HERE/arch/arm64/boot/mkpayload.py" -o "$W/payload.bin" kernel="$kernel" ${ramdisk:+ramdisk="$ramdisk"} \
 		${identity:+identity="$identity"} "--cmdline=${cmdline# }" > /dev/null || die "no payload"
 fi
-cp "${firmware%CODE.fd}VARS.fd" "$W/vars.fd" 2> /dev/null || truncate -s 64M "$W/vars.fd"
+cp "${firmware%CODE.fd}VARS.fd" "$W/vars.fd" 2> /dev/null || python3 -c 'import sys; open(sys.argv[1], "wb").truncate(64 * 1024 * 1024)' "$W/vars.fd"
 [ -n "$monitor" ] || monitor=$W/monitor
 : > "$log"
 machine=("$QEMU" -M "virt,gic-version=$QEMU_GIC" -cpu "$QEMU_CPU" -smp "$cpus" -m "$QEMU_MEMORY" -accel "$QEMU_ACCEL"
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" -drive "if=pflash,format=raw,file=$W/vars.fd"
 	-drive "file=fat:rw:$W/esp,format=raw,if=virtio" -device virtio-rng-pci -device ramfb
 	-device "loader,file=$W/payload.bin,addr=0xF0000000,force-raw=on" -display "$display"
-	-serial chardev:console -monitor "unix:$monitor,server,nowait" -no-reboot "${devices[@]}" "${extra[@]}")
+	-serial chardev:console -monitor "unix:$monitor,server,nowait" -no-reboot ${devices[@]+"${devices[@]}"} ${extra[@]+"${extra[@]}"})
 if [ -n "$interactive" ]; then
 	# (in the foreground: a command a script puts in the background reads nothing of the terminal)
 	echo "qemu-kernel: the console is this terminal (Ctrl-C ends it); the serial log: $log" >&2

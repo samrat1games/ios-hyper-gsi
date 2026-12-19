@@ -1,3 +1,9 @@
+# ios-hyper-gsi
+
+> **Fork notice:** This is **ios-hyper-gsi**, a QEMU-VM-first / multi-device fork of [melvincarroz/ios-hyper](https://github.com/melvincarroz/ios-hyper). See **[README-GSI.md](README-GSI.md)** for the macOS/Linux QEMU VM quickstart (`./tools/ios-hyper-gsi/run-vm.sh`) and GSI/VM architecture notes.
+
+---
+
 # ios-hyper
 
 English · [中文](README.zh.md)

@@ -18,4 +18,4 @@ export QEMU_GIC=${QEMU_GIC:-3}
 # an aarch64 UEFI build: QEMU_FIRMWARE, else the first of these that is there (Debian/Ubuntu: qemu-efi-aarch64);
 # its variables file is the one beside it (..._VARS.fd), else an empty one
 export QEMU_FIRMWARE=${QEMU_FIRMWARE:-}
-export QEMU_FIRMWARE_PLACES=${QEMU_FIRMWARE_PLACES:-/usr/share/AAVMF/AAVMF_CODE.fd /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/edk2/aarch64/QEMU_EFI.fd}
+export QEMU_FIRMWARE_PLACES=${QEMU_FIRMWARE_PLACES:-/usr/share/AAVMF/AAVMF_CODE.fd /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/edk2/aarch64/QEMU_EFI.fd /opt/homebrew/share/qemu/edk2-aarch64-code.fd /usr/local/share/qemu/edk2-aarch64-code.fd}

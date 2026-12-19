@@ -10,9 +10,11 @@
 # XNU_CLANG_DIR: the directory of clang and ld64.lld (default: where clang is found).
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-out=$(realpath -m "${1:?usage: tools/qemu-root.sh OUT.img}")
+out=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${1:?usage: tools/qemu-root.sh OUT.img}")
 L=${XNU_CLANG_DIR:-$(dirname "$(command -v clang)")}
-[ -x "$L/ld64.lld" ] || { echo "qemu-root: no ld64.lld beside clang in $L (XNU_CLANG_DIR=DIR)" >&2; exit 1; }
+LD64=${LD64_LLD:-}
+[ -n "$LD64" ] || { [ -x "$L/ld64.lld" ] && LD64="$L/ld64.lld"; } || LD64=$(command -v ld64.lld 2>/dev/null || true)
+[ -x "$LD64" ] || { echo "qemu-root: no ld64.lld in $L or PATH (XNU_CLANG_DIR=DIR or brew install lld)" >&2; exit 1; }
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 # (the platform as the kernel's link gives it: 2, the phones')
@@ -22,7 +24,7 @@ for c in "$HERE"/tools/qemu-init/*.c; do
 		-fno-stack-protector -Wall -Wextra -c "$c" -o "$W/$(basename "$c" .c).o"
 	objects+=("$W/$(basename "$c" .c).o")
 done
-"$L/ld64.lld" -arch arm64 -platform_version 2 16.5 16.5 -e _start -no_adhoc_codesign -no_fixup_chains \
+"$LD64" -arch arm64 -platform_version 2 16.5 16.5 -e _start -no_adhoc_codesign -no_fixup_chains \
 	-o "$W/init.lld" "${objects[@]}"
 mkdir -p "$W/root/sbin" "$W/root/dev" "$W/root/etc" "$W/root/mnt" "$W/root/tmp"
 printf '%s\n' "This root was made by tools/qemu-root.sh: an APFS image of nothing of Apple's, with" \
