@@ -54,7 +54,7 @@ $DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakio
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sms.dylib -framework Foundation -lobjc -o "$O/libhakios-sms.dylib" "$RN/../components/sms/inject_sms.m"
 # sound over Bluetooth that fits the controller's 115200 baud, in bluetoothd and audiomxd (components/bluetooth/inject_bt.m,
 # built in 11-24 -- was 16.5's tweak Enable Bluetooth 1.3)
-$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-bt.dylib -framework Foundation -o "$O/libhakios-bt.dylib" "$RN/../components/bluetooth/inject_bt.m"
+$DYN -fobjc-arc -DOS_OBJECT_USE_OBJC=0 -dynamiclib -install_name /hakios/lib/libhakios-bt.dylib -framework Foundation -o "$O/libhakios-bt.dylib" "$RN/../components/bluetooth/inject_bt.m"
 # (11-26) lockdownd (Settings > About > Name saves through it) gets the name kept in configd's preferences when configd
 # gives none, instead of resetting it to "iPhone" (components/name/inject_name.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-name.dylib -framework CoreFoundation -framework SystemConfiguration -o "$O/libhakios-name.dylib" "$RN/../components/name/inject_name.c"

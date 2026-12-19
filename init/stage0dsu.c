@@ -27,16 +27,17 @@ main(int argc, char **argv, char **envp)
 	if (fd > 2) {
 		close(fd);
 	}
-	printf("\n=== stage0dsu: the system volume from the phone's storage (/dev/ufs_dsu) ===\n");
+	printf("\n=== stage0dsu: the system volume from storage (/dev/ufs_dsu or /dev/rvblk0) ===\n");
 	/* (the node is made before the first process runs; a few tries in case it is not there yet) */
 	for (tries = 0; tries < 50; tries++) {
-		if (mount("apfs", "/flash", MNT_RDONLY, (void *)"/dev/ufs_dsu") == 0) {
+		if (mount("apfs", "/flash", MNT_RDONLY, (void *)"/dev/ufs_dsu") == 0 ||
+		    mount("apfs", "/flash", MNT_RDONLY, (void *)"/dev/rvblk0") == 0) {
 			break;
 		}
 		usleep(100000);
 	}
 	if (tries == 50) {
-		printf("stage0dsu: cannot mount /dev/ufs_dsu on /flash: %s\n", strerror(errno));
+		printf("stage0dsu: cannot mount /dev/ufs_dsu or /dev/rvblk0 on /flash: %s\n", strerror(errno));
 	} else if (sysctlbyname("kern.hakios_switch_root", NULL, NULL, switch_to, sizeof(switch_to) - 1) != 0) {
 		printf("stage0dsu: switching the root: %s\n", strerror(errno));
 	} else {

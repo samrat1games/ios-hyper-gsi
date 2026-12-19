@@ -112,6 +112,7 @@ put(uintptr_t address, const void *bytes, size_t size, bool text, const char *wh
 
 /* (theos' SDK has no <xpc/xpc.h>: the few functions used here, as libxpc in libSystem exports them) */
 typedef void *bt_xpc_t;
+#if !defined(__XPC_H__)
 extern const struct _xpc_type_s _xpc_type_dictionary, _xpc_type_connection;
 extern const struct _xpc_type_s *xpc_get_type(bt_xpc_t object);
 extern bt_xpc_t xpc_dictionary_create_reply(bt_xpc_t original);
@@ -122,6 +123,7 @@ extern void xpc_connection_set_event_handler(bt_xpc_t connection, void (^handler
 extern void xpc_connection_resume(bt_xpc_t connection);
 extern bt_xpc_t xpc_retain(bt_xpc_t object);
 extern void xpc_release(bt_xpc_t object);
+#endif
 extern bt_xpc_t bt_mach_service(const char *name, dispatch_queue_t queue, uint64_t flags)
     __asm__("_xpc_connection_create_mach_service");
 #define BT_LISTENER     (1ull << 0)     /* XPC_CONNECTION_MACH_SERVICE_LISTENER */
