@@ -21,7 +21,7 @@
 
 #define MAX_FROZEN 64
 
-/* Pure telemetry/indexing daemons that burn CPU in VM/GSI and are safe to keep paused */
+/* Pure telemetry/indexing/cloud daemons that burn CPU in VM/GSI and are safe to keep paused */
 static const char *const kAlwaysPauseList[] = {
 	"photoanalysisd",
 	"mediaanalysisd",
@@ -29,11 +29,32 @@ static const char *const kAlwaysPauseList[] = {
 	"triald",
 	"tipsd",
 	"parsec-fbf",
+	"parsecd",
 	"duetexpertd",
 	"suggestd",
 	"biomeagent",
 	"PhotosReliveWidget",
 	"knowledge-agent",
+	"siriknowledged",
+	"assistantd",
+	"spotlightknowledged",
+	"corerecentsd",
+	"homed",
+	"passd",
+	"mobileassetd",
+	"softwareupdateservicesd",
+	"otataskingagent",
+	"chronod",
+	"routined",
+	"geod",
+	"searchpartyd",
+	"findmydeviced",
+	"cloudd",
+	"bird",
+	"symptomsd",
+	"diagnosticd",
+	"contextstored",
+	"CallHistorySyncHelper",
 	NULL
 };
 

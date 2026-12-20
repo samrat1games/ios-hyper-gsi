@@ -29,7 +29,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define SAPD_URL "http://127.0.0.1:8099/sign"   /* sapd runs on the phone itself now (ios/userland/sapd, rc.jobs); no host */
+#define SAPD_URL "http://127.0.0.1:8099/sign"   /* on-device sapd */
+#define SAPD_HOST_URL "http://10.0.2.2:8099/sign" /* QEMU user-NAT host sapd fallback */
 
 static bool ours;
 
@@ -54,16 +55,16 @@ say(const char *format, ...)
 	write(2, line, (size_t)n);
 }
 
-/* POST the bytes to sapd and wait for the signature; a straight line, so it blocks on the reply */
 static NSData *
-sapd_sign(NSData *data)
+sapd_post(NSString *urlStr, NSData *data)
 {
-	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@SAPD_URL]];
+	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
 	__block NSData *signature = nil;
 	dispatch_semaphore_t done = dispatch_semaphore_create(0);
 
 	request.HTTPMethod = @"POST";
 	request.HTTPBody = data;
+	request.timeoutInterval = 8.0;
 	[request setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
 	[[[NSURLSession sharedSession] dataTaskWithRequest:request
 	    completionHandler:^(NSData *body, NSURLResponse *response, NSError *error) {
@@ -74,8 +75,19 @@ sapd_sign(NSData *data)
 		    }
 		    dispatch_semaphore_signal(done);
 	    }] resume];
-	dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+	dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
 	return signature;
+}
+
+/* POST the bytes to local sapd, falling back to QEMU host sapd (10.0.2.2:8099) */
+static NSData *
+sapd_sign(NSData *data)
+{
+	NSData *sig = sapd_post(@SAPD_URL, data);
+	if (sig.length > 0) {
+		return sig;
+	}
+	return sapd_post(@SAPD_HOST_URL, data);
 }
 
 static id (*old_signData)(id, SEL, id, id, NSError **);

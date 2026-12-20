@@ -62,12 +62,10 @@ if [ -z "${CPUS:-}" ]; then
 	else
 		HOST_CPUS=$(nproc 2>/dev/null || echo 4)
 	fi
-	if [ "$HOST_CPUS" -ge 8 ]; then
+	if [ "$HOST_CPUS" -ge 6 ]; then
 		CPUS=6
-	elif [ "$HOST_CPUS" -ge 6 ]; then
-		CPUS=5
 	else
-		CPUS=4
+		CPUS=$HOST_CPUS
 	fi
 fi
 if [ -z "${DISPLAY_OPT:-}" ]; then
@@ -113,6 +111,7 @@ exec "$QEMU" \
 	-global virtio-mmio.force-legacy=false \
 	-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
 	-device virtio-keyboard-device -device virtio-tablet-device \
-	-drive "file=$SYSTEM_APFS,format=raw,if=none,id=disk0,readonly=on" \
-	-device virtio-blk-device,drive=disk0 \
+	-object iothread,id=io0 \
+	-drive "file=$SYSTEM_APFS,format=raw,if=none,id=disk0,readonly=on,cache=unsafe,aio=threads" \
+	-device virtio-blk-device,drive=disk0,iothread=io0 \
 	-no-reboot
