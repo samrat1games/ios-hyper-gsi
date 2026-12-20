@@ -693,8 +693,7 @@ if [ -n "${STOREFRONT:-}" ]; then
 		printf 'f\t644\t0\t0\t/private/var/hakios-store.conf\t/var/hakios-store.conf\n' >> $T/etc/var.skel
 	fi
 fi
-# SIGNIN=1: and the keychain class that Apple ID sign-in cannot store here (components/apple-id/src/inject_kc.c).
-SIGNIN=${SIGNIN-1}
+# SIGNIN=1: optional keychain hook (uses upstream LAN proxy; keep off by default for portable VM-GSI)
 if [ -n "${SIGNIN:-}" ] && [ "$SIGNIN" != "0" ]; then
 	echo "/hakios/lib/libhakios-kc.dylib akd accountsd" >> $T/etc/inject.conf
 fi
