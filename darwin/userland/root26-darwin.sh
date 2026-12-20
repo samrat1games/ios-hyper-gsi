@@ -648,7 +648,8 @@ echo "/hakios/lib/libhakios-videodec.dylib mediaplaybackd videocodecd mediaparse
 # Camera.app: its preview's picture given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 echo "/hakios/lib/libhakios-camapp.dylib Camera" >> $T/etc/inject.conf
 # (2026-12-01) our pages under the App Store's own tab bar (components/store/storepages.m)
-# (ios-hyper: Apple's own App Store pages since 12-04 (all157): our look-alike pages are not put in)
+# Enables instant Today/Games/Apps/Sources/Search + GET via installerd without infinite JetPack loading in QEMU.
+echo "/hakios/lib/libhakios-storepages.dylib AppStore" >> $T/etc/inject.conf
 # Files and the document picker's service: no crash on a missing boot volume node, and why (components/files/inject_files.mm, 11-26)
 echo "/hakios/lib/libhakios-files.dylib Files com.apple.DocumentManager.Service" >> $T/etc/inject.conf
 # locationd: its Mescal signer refused before it asks fairplayd, which never answers here and would hold one of
