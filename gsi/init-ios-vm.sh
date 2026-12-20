@@ -38,23 +38,10 @@ if [ -z "${QEMU_ACCEL:-}" ]; then
 	fi
 fi
 
-# Auto-size RAM safely based on host memory (default 5G on 8GB+ devices, 4G on 6GB devices)
-if [ -z "${QEMU_MEMORY:-}" ]; then
-	if [ "$OS" = Darwin ]; then
-		TOTAL_GB=$(($(sysctl -n hw.memsize) / 1024 / 1024 / 1024))
-	elif [ -r /proc/meminfo ]; then
-		TOTAL_GB=$(awk '/MemTotal:/ {print int($2 / 1024 / 1024)}' /proc/meminfo)
-	else
-		TOTAL_GB=8
-	fi
-	if [ "$TOTAL_GB" -ge 10 ]; then
-		QEMU_MEMORY=6G
-	elif [ "$TOTAL_GB" -ge 7 ]; then
-		QEMU_MEMORY=5G
-	else
-		QEMU_MEMORY=4G
-	fi
-fi
+# Default to 3G host RAM: with PAYLOAD_BASE=0x50000000 + LOADER_BASE=0x41000000,
+# XNU gets ~2.55 GB of contiguous RAM inside only 3 GB total host RAM (vs 2.12 GB out of 5 GB before!).
+QEMU_MEMORY=${QEMU_MEMORY:-3G}
+PAYLOAD_ADDR=${PAYLOAD_ADDR:-0x50000000}
 
 if [ -z "${CPUS:-}" ]; then
 	if [ "$OS" = Darwin ]; then
@@ -121,7 +108,7 @@ exec "$QEMU" \
 	-drive "if=pflash,format=raw,file=$W/vars.fd" \
 	-drive "file=fat:rw:$W/esp,format=raw,if=virtio" \
 	-device virtio-rng-pci -device ramfb \
-	-device "loader,file=$W/payload.bin,addr=0xF0000000,force-raw=on" \
+	-device "loader,file=$W/payload.bin,addr=$PAYLOAD_ADDR,force-raw=on" \
 	-display "$DISPLAY_OPT" \
 	-chardev "stdio,id=console,signal=on,logfile=$LOG" -serial chardev:console \
 	-monitor "unix:$MON,server,nowait" \
