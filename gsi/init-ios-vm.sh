@@ -82,8 +82,16 @@ if [ -z "${DISPLAY_OPT:-}" ]; then
 	fi
 fi
 
+# Start Android API Bridge host daemon on 127.0.0.1:8098 (reachable from iOS VM at 10.0.2.2:8098)
+BRIDGE_SCRIPT=${BRIDGE_SCRIPT:-$BASE/bin/android-bridge-host.py}
+BRIDGE_PID=""
+if [ -f "$BRIDGE_SCRIPT" ] && ! (echo >/dev/tcp/127.0.0.1/8098) 2>/dev/null; then
+	python3 "$BRIDGE_SCRIPT" >/tmp/android-bridge-host.log 2>&1 &
+	BRIDGE_PID=$!
+fi
+
 W=$(mktemp -d)
-trap 'rm -rf "$W"' EXIT
+trap 'rm -rf "$W"; [ -n "$BRIDGE_PID" ] && kill "$BRIDGE_PID" 2>/dev/null || true' EXIT
 mkdir -p "$W/esp/EFI/BOOT"
 cp "$LOADER" "$W/esp/EFI/BOOT/BOOTAA64.EFI"
 python3 -c 'import sys; open(sys.argv[1], "wb").truncate(64 * 1024 * 1024)' "$W/vars.fd"

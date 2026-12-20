@@ -49,7 +49,7 @@ static const char *const kBoostList[] = {
 	NULL
 };
 
-/* Background daemons that consume CPU/I/O during gameplay and are safe to SIGSTOP/SIGCONT */
+/* Background daemons throttled to nice +20 at all times, and SIGSTOP'd during gameplay */
 static const char *const kSuspendList[] = {
 	"assetsd",
 	"photolibraryd",
@@ -72,6 +72,13 @@ static const char *const kSuspendList[] = {
 	"routined",
 	"searchpartyd",
 	"findmydeviced",
+	"mobileassetd",
+	"softwareupdateservicesd",
+	"otataskingagent",
+	"homed",
+	"corerecentsd",
+	"parsecd",
+	"siriknowledged",
 	"CallHistorySyncHelper",
 	NULL
 };
@@ -159,7 +166,7 @@ enter_game_mode(struct kinfo_proc *procs, int count, pid_t game_pid, const char 
 		}
 	}
 	if (game_pid > 1) {
-		(void)setpriority(PRIO_PROCESS, (id_t)game_pid, -15);
+		(void)setpriority(PRIO_PROCESS, (id_t)game_pid, -18);
 	}
 	g_game_mode = true;
 	printf("gamemoded: GAME MODE ON (%s pid=%d): suspended %d background daemons\n",
@@ -202,6 +209,7 @@ main(void)
 	/* Let SpringBoard & PosterBoard finish initial XPC boot before pausing any daemons */
 	sleep(15);
 
+	bool reported = false;
 	for (;;) {
 		int count = 0;
 		struct kinfo_proc *procs = list_procs(&count);
@@ -209,6 +217,7 @@ main(void)
 			pid_t active_game = 0;
 			char active_name[32] = { 0 };
 			bool manual = (access("/tmp/gamemode.on", F_OK) == 0);
+			int n_paused = 0, n_throttled = 0, n_boosted = 0;
 
 			for (int i = 0; i < count; i++) {
 				pid_t pid = procs[i].kp_proc.p_pid;
@@ -220,17 +229,27 @@ main(void)
 					if (procs[i].kp_proc.p_stat != SSTOP) {
 						(void)kill(pid, SIGSTOP);
 					}
+					n_paused++;
 					continue;
 				}
 				if (name_in_list(comm, kBoostList)) {
-					(void)setpriority(PRIO_PROCESS, (id_t)pid, -8);
+					(void)setpriority(PRIO_PROCESS, (id_t)pid, -10);
+					n_boosted++;
 				} else if (name_in_list(comm, kSuspendList)) {
 					(void)setpriority(PRIO_PROCESS, (id_t)pid, 20);
+					n_throttled++;
 				}
 				if (active_game == 0 && (name_in_list(comm, kGameNames) || proc_is_user_app(pid))) {
 					active_game = pid;
 					snprintf(active_name, sizeof(active_name), "%s", comm);
 				}
+			}
+
+			if (!reported) {
+				printf("gamemoded: active optimization -> %d paused (0%% CPU), %d throttled (nice +20), %d UI boosted (nice -10)\n",
+				       n_paused, n_throttled, n_boosted);
+				fflush(stdout);
+				reported = true;
 			}
 
 			if ((active_game > 0 || manual) && !g_game_mode) {
@@ -240,7 +259,7 @@ main(void)
 			}
 			free(procs);
 		}
-		sleep(2);
+		sleep(3);
 	}
 	return 0;
 }
