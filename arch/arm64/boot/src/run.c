@@ -750,7 +750,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		 * every allocated region in the memory map, then this stack again.
 		 */
 		map_size = sizeof(map_buf);
-		if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		if (!str_eq(PLAT->name, "qemu-virt") &&
+		    !EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
 			for (uint64_t off = 0; off < map_size; off += desc_size) {
 				efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
 				/* loader/boot-services/runtime code and data, ACPI tables; XNU's own window is handled below */
