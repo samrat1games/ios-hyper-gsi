@@ -692,9 +692,9 @@ if [ -n "${STOREFRONT:-}" ]; then
 		printf 'f\t644\t0\t0\t/private/var/hakios-store.conf\t/var/hakios-store.conf\n' >> $T/etc/var.skel
 	fi
 fi
-# SIGNIN=1: and the keychain class that Apple ID sign-in cannot store here (components/apple-id/src/inject_kc.c). Apart
-# from a sign-in it changes nothing, so it is its own knob.
-if [ -n "${SIGNIN:-}" ]; then
+# SIGNIN=1: and the keychain class that Apple ID sign-in cannot store here (components/apple-id/src/inject_kc.c).
+SIGNIN=${SIGNIN-1}
+if [ -n "${SIGNIN:-}" ] && [ "$SIGNIN" != "0" ]; then
 	echo "/hakios/lib/libhakios-kc.dylib akd accountsd" >> $T/etc/inject.conf
 fi
 # (ios-hyper) the lines the phone's image got after the first generation

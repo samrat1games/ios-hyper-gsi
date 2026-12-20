@@ -96,7 +96,14 @@ mkdir -p "$W/esp/EFI/BOOT"
 cp "$LOADER" "$W/esp/EFI/BOOT/BOOTAA64.EFI"
 python3 -c 'import sys; open(sys.argv[1], "wb").truncate(64 * 1024 * 1024)' "$W/vars.fd"
 
-CMDLINE="cpus=$CPUS virtio_net=1 virtio_input=1 virtio_blk=1 rd=md0 launchd_unsecure_cache=1 gpu=0 island=0 ${BOOT_ARGS_EXTRA:-}"
+# Keep a persistent device serial/ECID seed locally across reboots (required for Apple ID / App Store sessions)
+ID_FILE=${IDENTITY_FILE:-$BASE/identity.seed}
+if [ ! -s "$ID_FILE" ]; then
+	python3 -c 'import secrets; print(f"{secrets.randbits(64):016x}")' > "$ID_FILE"
+fi
+IDENTITY_SEED=$(tr -d ' \r\n' < "$ID_FILE")
+
+CMDLINE="cpus=$CPUS identity=$IDENTITY_SEED virtio_net=1 virtio_input=1 virtio_blk=1 rd=md0 launchd_unsecure_cache=1 gpu=0 island=0 ${BOOT_ARGS_EXTRA:-}"
 python3 "$MKPAYLOAD" -o "$W/payload.bin" \
 	"kernel=$KERNEL" \
 	"ramdisk=$ROOT_APFS" \
