@@ -62,10 +62,12 @@ if [ -z "${CPUS:-}" ]; then
 	else
 		HOST_CPUS=$(nproc 2>/dev/null || echo 4)
 	fi
-	if [ "$HOST_CPUS" -ge 6 ]; then
+	# Leave >=2 host cores for macOS/Linux host + QEMU iothread so HVF/KVM vCPUs
+	# are never preempted while holding an XNU ticket spinlock.
+	if [ "$HOST_CPUS" -ge 8 ]; then
 		CPUS=6
 	else
-		CPUS=$HOST_CPUS
+		CPUS=4
 	fi
 fi
 if [ -z "${DISPLAY_OPT:-}" ]; then
