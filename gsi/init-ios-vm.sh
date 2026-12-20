@@ -1,0 +1,104 @@
+#!/bin/bash
+# gsi/init-ios-vm.sh: Universal ARM64 iOS 27 VM-GSI runtime launcher.
+# Runs on any ARM64 Android (Termux / Linux chroot / VM-GSI system.img), Linux, or Apple Silicon macOS.
+# Automatically selects KVM (Android/Linux), HVF (Apple Silicon macOS), or TCG fallback.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+BASE=${IOS_HYPER_GSI_DIR:-$(cd "$HERE/.." && pwd)}
+
+KERNEL=${KERNEL:-$BASE/boot/mach.development.bcm2837}
+LOADER=${LOADER:-$BASE/boot/loader.efi}
+UEFI_FD=${UEFI_FD:-$BASE/boot/QEMU_EFI.fd}
+ROOT_APFS=${ROOT_APFS:-$BASE/images/root26-darwin.apfs}
+SYSTEM_APFS=${SYSTEM_APFS:-$BASE/images/system27.apfs}
+MKPAYLOAD=${MKPAYLOAD:-$BASE/bin/mkpayload.py}
+LOG=${LOG:-/tmp/ios-hyper-vm.log}
+MON=${MON:-/tmp/ios-hyper-vm.mon}
+
+QEMU=${QEMU:-$(command -v qemu-system-aarch64 || true)}
+[ -n "$QEMU" ] || { echo "init-ios-vm: qemu-system-aarch64 not found (Android Termux: pkg install qemu-system-aarch64-headless)" >&2; exit 1; }
+for f in "$KERNEL" "$LOADER" "$UEFI_FD" "$ROOT_APFS" "$SYSTEM_APFS"; do
+	[ -f "$f" ] || { echo "init-ios-vm: missing required file: $f" >&2; exit 1; }
+done
+
+# Auto-detect fastest hardware accelerator on host SoC (Snapdragon/MediaTek/Unisoc/Apple Silicon)
+OS=$(uname -s)
+if [ -z "${QEMU_ACCEL:-}" ]; then
+	if [ "$OS" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
+		QEMU_ACCEL="hvf"
+		QEMU_CPU=${QEMU_CPU:-host}
+	elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+		QEMU_ACCEL="kvm"
+		QEMU_CPU=${QEMU_CPU:-host}
+	else
+		QEMU_ACCEL="tcg,tb-size=384"
+		QEMU_CPU=${QEMU_CPU:-cortex-a76}
+	fi
+fi
+
+# Auto-size RAM safely based on host memory (default 5G on 8GB+ devices, 4G on 6GB devices)
+if [ -z "${QEMU_MEMORY:-}" ]; then
+	if [ "$OS" = Darwin ]; then
+		TOTAL_GB=$(($(sysctl -n hw.memsize) / 1024 / 1024 / 1024))
+	elif [ -r /proc/meminfo ]; then
+		TOTAL_GB=$(awk '/MemTotal:/ {print int($2 / 1024 / 1024)}' /proc/meminfo)
+	else
+		TOTAL_GB=8
+	fi
+	if [ "$TOTAL_GB" -ge 10 ]; then
+		QEMU_MEMORY=6G
+	elif [ "$TOTAL_GB" -ge 7 ]; then
+		QEMU_MEMORY=5G
+	else
+		QEMU_MEMORY=4G
+	fi
+fi
+
+CPUS=${CPUS:-4}
+if [ -z "${DISPLAY_OPT:-}" ]; then
+	if [ "$OS" = Darwin ]; then
+		DISPLAY_OPT="cocoa,show-cursor=on"
+	elif [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+		DISPLAY_OPT="gtk,show-cursor=on"
+	else
+		# Headless Android/Linux: expose VNC on 127.0.0.1:5900 so any VNC viewer / Termux-X11 can show fullscreen iOS
+		DISPLAY_OPT="vnc=127.0.0.1:0"
+		echo "init-ios-vm: headless display -> connect VNC viewer to 127.0.0.1:5900"
+	fi
+fi
+
+W=$(mktemp -d)
+trap 'rm -rf "$W"' EXIT
+mkdir -p "$W/esp/EFI/BOOT"
+cp "$LOADER" "$W/esp/EFI/BOOT/BOOTAA64.EFI"
+python3 -c 'import sys; open(sys.argv[1], "wb").truncate(64 * 1024 * 1024)' "$W/vars.fd"
+
+CMDLINE="cpus=$CPUS virtio_net=1 virtio_input=1 virtio_blk=1 rd=md0 launchd_unsecure_cache=1 gpu=0 island=0 ${BOOT_ARGS_EXTRA:-}"
+python3 "$MKPAYLOAD" -o "$W/payload.bin" \
+	"kernel=$KERNEL" \
+	"ramdisk=$ROOT_APFS" \
+	"--cmdline=$CMDLINE" >/dev/null
+
+echo "=== ios-hyper-gsi VM-GSI Runtime ==="
+echo "  accel   : $QEMU_ACCEL (cpu=$QEMU_CPU, smp=$CPUS, mem=$QEMU_MEMORY)"
+echo "  display : $DISPLAY_OPT"
+echo "  network : virtio-net (en0 -> host Wi-Fi/LTE via user NAT)"
+echo "  log     : $LOG"
+
+exec "$QEMU" \
+	-M virt,gic-version=3 -cpu "$QEMU_CPU" -smp "$CPUS" -m "$QEMU_MEMORY" -accel "$QEMU_ACCEL" \
+	-drive "if=pflash,format=raw,readonly=on,file=$UEFI_FD" \
+	-drive "if=pflash,format=raw,file=$W/vars.fd" \
+	-drive "file=fat:rw:$W/esp,format=raw,if=virtio" \
+	-device virtio-rng-pci -device ramfb \
+	-device "loader,file=$W/payload.bin,addr=0xF0000000,force-raw=on" \
+	-display "$DISPLAY_OPT" \
+	-chardev "stdio,id=console,signal=on,logfile=$LOG" -serial chardev:console \
+	-monitor "unix:$MON,server,nowait" \
+	-global virtio-mmio.force-legacy=false \
+	-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
+	-device virtio-keyboard-device -device virtio-tablet-device \
+	-drive "file=$SYSTEM_APFS,format=raw,if=none,id=disk0,readonly=on" \
+	-device virtio-blk-device,drive=disk0 \
+	-no-reboot

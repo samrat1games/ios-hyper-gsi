@@ -448,6 +448,22 @@ for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServi
     com.apple.fileindexerd com.apple.SafariBookmarksSyncAgent com.apple.safetyalertsd com.apple.security.cryptexd; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
+# (ios-hyper-gsi) GSI_GAMEMODE=1: trim heavy background indexing/telemetry daemons and enable dynamic gamemoded
+if [ -n "${GSI_GAMEMODE:-}" ]; then
+	for job in com.apple.spaceattributiond com.apple.photoanalysisd com.apple.mediaanalysisd \
+	    com.apple.assistantd com.apple.siriinferenced com.apple.suggestd \
+	    com.apple.searchd com.apple.spotlightknowledged com.apple.duetexpertd \
+	    com.apple.analyticsd com.apple.diagnosticd com.apple.symptomsd \
+	    com.apple.CallHistorySyncHelper; do
+		[ -f "$J/$job.plist" ] && rm -f "$J/$job.plist" && echo "  gamemode: disabled $job"
+	done
+	$DYN -o "$OBJ/gamemoded.raw" "$RN/../components/gamemode/gamemoded.c"
+	pac_strip "$OBJ/gamemoded.raw" "$T/bin/gamemoded"
+	rm -f "$OBJ/gamemoded.raw"
+	$LDID -Cadhoc -S "$T/bin/gamemoded"
+	cp "$RN/../components/gamemode/com.ioshyper.gamemoded.plist" "$J/com.ioshyper.gamemoded.plist"
+	echo "  job com.ioshyper.gamemoded (dynamic Game Mode optimizer)"
+fi
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
 #
