@@ -90,7 +90,7 @@ if [ ! -s "$ID_FILE" ]; then
 fi
 IDENTITY_SEED=$(tr -d ' \r\n' < "$ID_FILE")
 
-CMDLINE="cpus=$CPUS identity=$IDENTITY_SEED virtio_net=1 virtio_input=1 virtio_blk=1 rd=md0 launchd_unsecure_cache=1 gpu=0 island=0 ${BOOT_ARGS_EXTRA:-}"
+CMDLINE="cpus=$CPUS identity=$IDENTITY_SEED slto_us=30000000 tlto_us=30000000 virtio_net=1 virtio_input=1 virtio_blk=1 rd=md0 launchd_unsecure_cache=1 gpu=0 island=0 ${BOOT_ARGS_EXTRA:-}"
 python3 "$MKPAYLOAD" -o "$W/payload.bin" \
 	"kernel=$KERNEL" \
 	"ramdisk=$ROOT_APFS" \
