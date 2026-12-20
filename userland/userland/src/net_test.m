@@ -472,7 +472,7 @@ wifi(void)
 		return;
 	}
 	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
-		wanted |= strcmp(word, "wifi=1") == 0 || strcmp(word, "nw=1") == 0;     /* (nw=1: popsicle's radio) */
+		wanted |= strcmp(word, "wifi=1") == 0 || strcmp(word, "nw=1") == 0 || strcmp(word, "virtio_net=1") == 0;     /* (nw=1: popsicle's radio; virtio_net=1: QEMU VM) */
 	}
 	if (!wanted) {
 		return;

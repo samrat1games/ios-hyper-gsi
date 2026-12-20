@@ -28,6 +28,7 @@ import hashlib
 import os
 import stat
 import struct
+import sys
 import unicodedata
 import zlib
 
@@ -882,6 +883,9 @@ class Container:
                 f.seek(bno * BS)
                 f.write(blocks[bno])
             for v in self.vols:
+                punched_hi = 0
+                contig_lo = None
+                contig_hi = 0
                 for sid, (start, n) in sorted(v.extents.items(), key=lambda e: e[1][0]):
                     kind, where, size = v.data[sid]
                     f.seek(start * BS)
@@ -897,6 +901,22 @@ class Container:
                     else:
                         v.spool.seek(where)
                         f.write(v.spool.read(size))
+                        # Reclaim spool disk blocks as we copy so peak disk usage stays ~1x image size
+                        # instead of ~2x (spool + output). Safe because each spool extent is read once.
+                        if sys.platform == 'darwin' and size > 0:
+                            if contig_lo is not None and where == contig_hi:
+                                contig_hi = where + size
+                            else:
+                                contig_lo, contig_hi = where, where + size
+                            s_lo = max(punched_hi, (contig_lo + BS - 1) & ~(BS - 1))
+                            s_hi = contig_hi & ~(BS - 1)
+                            if s_hi - s_lo >= (1 << 20):
+                                try:
+                                    import fcntl
+                                    fcntl.fcntl(v.spool.fileno(), 99, struct.pack('=IIqq', 0, 0, s_lo, s_hi - s_lo))
+                                    punched_hi = s_hi
+                                except OSError:
+                                    pass
         return free_total
 
 

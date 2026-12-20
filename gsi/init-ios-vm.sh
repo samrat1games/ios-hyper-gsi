@@ -16,6 +16,7 @@ MKPAYLOAD=${MKPAYLOAD:-$BASE/bin/mkpayload.py}
 LOG=${LOG:-/tmp/ios-hyper-vm.log}
 MON=${MON:-/tmp/ios-hyper-vm.mon}
 
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 QEMU=${QEMU:-$(command -v qemu-system-aarch64 || true)}
 [ -n "$QEMU" ] || { echo "init-ios-vm: qemu-system-aarch64 not found (Android Termux: pkg install qemu-system-aarch64-headless)" >&2; exit 1; }
 for f in "$KERNEL" "$LOADER" "$UEFI_FD" "$ROOT_APFS" "$SYSTEM_APFS"; do
