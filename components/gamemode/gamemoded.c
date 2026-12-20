@@ -21,18 +21,42 @@
 
 #define MAX_FROZEN 64
 
-/* Background daemons that consume CPU/I/O during gameplay and are safe to SIGSTOP/SIGCONT */
-static const char *const kSuspendList[] = {
+/* Pure telemetry/indexing daemons that burn CPU in VM/GSI and are safe to keep paused */
+static const char *const kAlwaysPauseList[] = {
 	"photoanalysisd",
 	"mediaanalysisd",
+	"analyticsd",
+	"triald",
+	"tipsd",
+	"parsec-fbf",
+	"duetexpertd",
+	"suggestd",
+	"biomeagent",
+	"PhotosReliveWidget",
+	"knowledge-agent",
+	NULL
+};
+
+/* Interactive UI / core apps that get boosted priority */
+static const char *const kBoostList[] = {
+	"SpringBoard",
+	"backboardd",
+	"AppStore",
+	"Sileo",
+	"MobileSafari",
+	"Preferences",
+	"PosterBoard",
+	NULL
+};
+
+/* Background daemons that consume CPU/I/O during gameplay and are safe to SIGSTOP/SIGCONT */
+static const char *const kSuspendList[] = {
 	"assetsd",
 	"photolibraryd",
 	"spaceattributiond",
 	"spotlightknowledged",
 	"searchd",
 	"assistantd",
-	"duetexpertd",
-	"suggestd",
 	"locationd",
 	"geod",
 	"sharingd",
@@ -41,11 +65,13 @@ static const char *const kSuspendList[] = {
 	"remindd",
 	"bird",
 	"cloudd",
-	"analyticsd",
 	"diagnosticd",
 	"symptomsd",
 	"chronod",
 	"cameracaptured",
+	"routined",
+	"searchpartyd",
+	"findmydeviced",
 	"CallHistorySyncHelper",
 	NULL
 };
@@ -133,7 +159,7 @@ enter_game_mode(struct kinfo_proc *procs, int count, pid_t game_pid, const char 
 		}
 	}
 	if (game_pid > 1) {
-		(void)setpriority(PRIO_PROCESS, (id_t)game_pid, -10);
+		(void)setpriority(PRIO_PROCESS, (id_t)game_pid, -15);
 	}
 	g_game_mode = true;
 	printf("gamemoded: GAME MODE ON (%s pid=%d): suspended %d background daemons\n",
@@ -188,10 +214,20 @@ main(void)
 				if (pid <= 1) {
 					continue;
 				}
-				if (name_in_list(comm, kGameNames) || proc_is_user_app(pid)) {
+				if (name_in_list(comm, kAlwaysPauseList)) {
+					if (procs[i].kp_proc.p_stat != SSTOP) {
+						(void)kill(pid, SIGSTOP);
+					}
+					continue;
+				}
+				if (name_in_list(comm, kBoostList)) {
+					(void)setpriority(PRIO_PROCESS, (id_t)pid, -8);
+				} else if (name_in_list(comm, kSuspendList)) {
+					(void)setpriority(PRIO_PROCESS, (id_t)pid, 20);
+				}
+				if (active_game == 0 && (name_in_list(comm, kGameNames) || proc_is_user_app(pid))) {
 					active_game = pid;
 					snprintf(active_name, sizeof(active_name), "%s", comm);
-					break;
 				}
 			}
 

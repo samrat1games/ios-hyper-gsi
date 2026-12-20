@@ -56,7 +56,20 @@ if [ -z "${QEMU_MEMORY:-}" ]; then
 	fi
 fi
 
-CPUS=${CPUS:-4}
+if [ -z "${CPUS:-}" ]; then
+	if [ "$OS" = Darwin ]; then
+		HOST_CPUS=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+	else
+		HOST_CPUS=$(nproc 2>/dev/null || echo 4)
+	fi
+	if [ "$HOST_CPUS" -ge 8 ]; then
+		CPUS=6
+	elif [ "$HOST_CPUS" -ge 6 ]; then
+		CPUS=5
+	else
+		CPUS=4
+	fi
+fi
 if [ -z "${DISPLAY_OPT:-}" ]; then
 	if [ "$OS" = Darwin ]; then
 		DISPLAY_OPT="cocoa,show-cursor=on"
