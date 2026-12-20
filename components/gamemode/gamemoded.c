@@ -21,7 +21,7 @@
 
 #define MAX_FROZEN 64
 
-/* Pure telemetry/indexing/cloud daemons that burn CPU in VM/GSI and are safe to keep paused */
+/* Pure telemetry/indexing daemons that are 100% safe to keep paused after boot */
 static const char *const kAlwaysPauseList[] = {
 	"photoanalysisd",
 	"mediaanalysisd",
@@ -29,32 +29,11 @@ static const char *const kAlwaysPauseList[] = {
 	"triald",
 	"tipsd",
 	"parsec-fbf",
-	"parsecd",
 	"duetexpertd",
 	"suggestd",
 	"biomeagent",
 	"PhotosReliveWidget",
 	"knowledge-agent",
-	"siriknowledged",
-	"assistantd",
-	"spotlightknowledged",
-	"corerecentsd",
-	"homed",
-	"passd",
-	"mobileassetd",
-	"softwareupdateservicesd",
-	"otataskingagent",
-	"chronod",
-	"routined",
-	"geod",
-	"searchpartyd",
-	"findmydeviced",
-	"cloudd",
-	"bird",
-	"symptomsd",
-	"diagnosticd",
-	"contextstored",
-	"CallHistorySyncHelper",
 	NULL
 };
 
@@ -220,6 +199,8 @@ main(void)
 	signal(SIGINT, on_term);
 	printf("gamemoded: started (watching for games and /tmp/gamemode.on)\n");
 	fflush(stdout);
+	/* Let SpringBoard & PosterBoard finish initial XPC boot before pausing any daemons */
+	sleep(15);
 
 	for (;;) {
 		int count = 0;
