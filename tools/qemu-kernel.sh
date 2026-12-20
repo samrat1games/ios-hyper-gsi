@@ -86,7 +86,7 @@ while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	--monitor) monitor=$(rp_m "$2"); shift 2 ;;
 	--qmp) qmp=$(rp_m "$2"); shift 2 ;;
 	--interactive) interactive=1; shift ;;
-	--window) if [ "$(uname -s)" = Darwin ]; then display=cocoa; else display=gtk; fi; shift ;;
+	--window) if [ "$(uname -s)" = Darwin ]; then display=cocoa,show-cursor=on; else display=gtk,show-cursor=on; fi; shift ;;
 	*) die "unknown option $1 (the head of this file lists them)" ;;
 	esac
 done

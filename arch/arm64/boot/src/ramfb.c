@@ -8,12 +8,12 @@
  * is simply replaced). In QEMU the display is then exactly what Darwin expects; on the real phone
  * the kernel's display driver scales that picture to the panel.
  */
-#define PHONE_WIDTH     1125            /* the screen of the iPhone X, whose identity we carry */
-#define PHONE_HEIGHT    2436
-/* HAKIOS_RAMFB_HEIGHT: QEMU's ramfb refuses a mode taller than 2048 (bochs-vbe's
- * VBE_DISPI_MAX_YRES), so the panel is asked for 2048 rows and the kernel scales the
- * 1125x2436 display into it -- the same thing it does on a real phone. */
-#define RAMFB_HEIGHT    2048
+#ifndef PHONE_WIDTH
+#define PHONE_WIDTH     416             /* 16-byte aligned portrait iPhone 11 aspect (~1:2 of 828x1792), fits laptop screens */
+#endif
+#ifndef RAMFB_HEIGHT
+#define RAMFB_HEIGHT    896
+#endif
 #define FW_CFG_BASE     0x09020000ULL   /* QEMU virt: data at +0, selector at +8, DMA address at +16 */
 #define FW_CFG_FILE_DIR 0x19
 #define FW_CFG_DMA_SELECT 0x08

@@ -94,7 +94,8 @@ efi_main(efi_handle image, efi_system_table *st)
 		/* Only QEMU maps fw_cfg at 0x09020000. A real phone with an
 		 * unrecognized GOP base still has a usable firmware framebuffer;
 		 * don't probe QEMU MMIO just because no board profile matched. */
-		if (PLAT == &platform_qemu_virt && SCREEN.base == platform_qemu_virt.fb_base)
+		if (PLAT == &platform_qemu_virt &&
+		    (SCREEN.base == platform_qemu_virt.fb_base || (SCREEN.width == 800 && SCREEN.height == 600)))
 			ramfb_phone_screen();
 		else if (PLAT == &platform_qemu_virt)
 			print("display: unknown framebuffer; keeping the firmware mode\n");
