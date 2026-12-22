@@ -11,6 +11,7 @@
     <application
         android:name=".App"
         android:allowBackup="true"
+        android:extractNativeLibs="true"
         android:label="iOS Hyper GSI"
         android:supportsRtl="true"
         android:theme="@style/Theme.IOSHyperGSI"

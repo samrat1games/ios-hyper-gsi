@@ -11,13 +11,19 @@ android {
         applicationId = "com.ioshyper.gsi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0-fullscreen"
+        versionCode = 4
+        versionName = "1.3.0-standalone"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 

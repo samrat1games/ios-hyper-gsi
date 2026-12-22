@@ -14,11 +14,14 @@ import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -199,26 +202,29 @@ class MainActivity : AppCompatActivity() {
         bg.execute {
             try {
                 val outRoot = runtimeDir()
-                val marker = File(outRoot, ".base-v2-extracted")
+                val marker = File(outRoot, ".base-v3-extracted")
                 val kernel = File(outRoot, "boot/mach.development.bcm2837")
-                val nativeBin = File(filesDir, "gsi-native")
-                if (marker.exists() && kernel.exists() && nativeBin.exists()) {
-                    appendLog("Встроенная база готова: gsi-native + XNU 12377 + UEFI + Ramdisk")
+                val qlibsDir = File(filesDir, "qemu-libs")
+                if (marker.exists() && kernel.exists() && qlibsDir.exists()) {
+                    appendLog("Встроенная база готова: QEMU 11.1.4 + gsi-native + XNU 12377 + UEFI (без Termux!)")
                     return@execute
                 }
-                appendLog("Распаковка встроенной базы из APK (gsi-native + XNU + UEFI + Ramdisk)...")
+                appendLog("Распаковка встроенной базы (QEMU 11.1.4 + XNU + UEFI + Ramdisk)...")
                 copyAssetDir("base", outRoot)
-                // Copy native ARM64 binaries to executable app filesDir (Android blocks exec on /sdcard)
-                File(outRoot, "bin/gsi-native").takeIf { it.exists() }?.let { src ->
-                    src.copyTo(nativeBin, overwrite = true)
-                    nativeBin.setExecutable(true, false)
-                }
                 File(outRoot, "bin/test-ios-stage3").takeIf { it.exists() }?.let { src ->
-                    val dst = File(filesDir, "test-ios-stage3")
-                    src.copyTo(dst, overwrite = true)
+                    src.copyTo(File(filesDir, "test-ios-stage3"), overwrite = true)
                 }
+                // Extract embedded QEMU shared libraries into filesDir/qemu-libs (preserves .so symlinks)
+                qlibsDir.mkdirs()
+                val tarTmp = File(filesDir, "qemu-libs.tar.gz")
+                assets.open("qemu-libs.tar.gz").use { inp ->
+                    FileOutputStream(tarTmp).use { out -> inp.copyTo(out) }
+                }
+                ProcessBuilder("tar", "-xzf", tarTmp.absolutePath, "-C", qlibsDir.absolutePath)
+                    .redirectErrorStream(true).start().waitFor()
+                tarTmp.delete()
                 marker.writeText("ok\n")
-                appendLog("База распакована: gsi-native (без QEMU) + XNU 12377 + loader.efi готовы!")
+                appendLog("Готово! QEMU 11.1.4 + gsi-native + XNU 12377 + UEFI встроены (Termux не нужен).")
             } catch (e: Exception) {
                 appendLog("Ошибка распаковки встроенной базы: ${e.message}")
             }
@@ -364,40 +370,61 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildPayloadBin(outFile: File, kernel: File, ramdisk: File, cmdline: String) {
+        val body = ByteArrayOutputStream()
+        fun addEntry(name: String, data: ByteArray) {
+            val hdr = ByteArray(24)
+            val nb = name.toByteArray(Charsets.UTF_8)
+            System.arraycopy(nb, 0, hdr, 0, minOf(nb.size, 15))
+            ByteBuffer.wrap(hdr, 16, 8).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(data.size)
+                .putInt(0)
+            body.write(hdr)
+            body.write(data)
+            val pad = (16 - (data.size % 16)) % 16
+            if (pad > 0) body.write(ByteArray(pad))
+        }
+        addEntry("kernel", kernel.readBytes())
+        addEntry("ramdisk", ramdisk.readBytes())
+        addEntry("cmdline", (cmdline + "\u0000").toByteArray(Charsets.UTF_8))
+        body.write(ByteArray(24))
+        val bodyBytes = body.toByteArray()
+        val topHdr = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0x50554E58) // "XNUP"
+            .putInt(bodyBytes.size)
+            .array()
+        FileOutputStream(outFile).use { fos ->
+            fos.write(topHdr)
+            fos.write(bodyBytes)
+        }
+    }
+
     private fun launchGuestOs() {
         val cfg = currentConfig()
         val dir = runtimeDir()
+        val nativeDir = applicationInfo.nativeLibraryDir
 
-        // Native mode (gsi-native): runs real iOS ARM64 Mach-O directly on Android Linux CPU (ZERO QEMU!)
+        // 1. Native mode (gsi-native, ZERO QEMU)
         if (toggleEngine.checkedButtonId == R.id.btnEngineNative) {
-            val nativeBin = File(filesDir, "gsi-native")
+            val nativeBin = File(nativeDir, "libgsi_native.so")
             val machoTarget = listOf(
                 File(dir, "native/app.macho"),
                 File(filesDir, "test-ios-stage3")
             ).firstOrNull { it.exists() }
             if (!nativeBin.exists() || machoTarget == null) {
-                appendLog("Подожди 2 сек пока распакуется gsi-native...")
+                appendLog("Подожди 2 сек пока распакуется база...")
                 return
             }
             appendLog("Запуск Native (gsi-native, без QEMU, MobileGestalt=${cfg.deviceClass})...")
             btnLaunch.isEnabled = false
             bg.execute {
                 try {
-                    val pb = if (cfg.tempRootEnabled) {
-                        ProcessBuilder(
-                            "su", "-c",
-                            "cp '${nativeBin.absolutePath}' /data/local/tmp/gsi-native && chmod +x /data/local/tmp/gsi-native && " +
-                                "/data/local/tmp/gsi-native --root '${dir.absolutePath}' --class '${cfg.deviceClass}' '${machoTarget.absolutePath}'"
-                        )
-                    } else {
-                        ProcessBuilder(
-                            nativeBin.absolutePath,
-                            "--root", dir.absolutePath,
-                            "--class", cfg.deviceClass,
-                            machoTarget.absolutePath
-                        )
-                    }
-                    pb.redirectErrorStream(true)
+                    val pb = ProcessBuilder(
+                        nativeBin.absolutePath,
+                        "--root", dir.absolutePath,
+                        "--class", cfg.deviceClass,
+                        machoTarget.absolutePath
+                    ).redirectErrorStream(true)
                     val proc = pb.start()
                     proc.inputStream.bufferedReader().forEachLine { line -> appendLog(line) }
                     val code = proc.waitFor()
@@ -411,60 +438,87 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val envFile = File(dir, "runtime.env")
-        val envContent = buildString {
-            appendLine("IOS_HYPER_GSI_DIR=${dir.absolutePath}")
-            appendLine("OS_TARGET=${cfg.osTarget}")
-            appendLine("UEFI_MODE=${cfg.uefiMode}")
-            appendLine("DEVICE_CLASS=${cfg.deviceClass.lowercase(Locale.US)}")
-            appendLine("MG_DEVICE_CLASS=${cfg.deviceClass}")
-            appendLine("QEMU_MEMORY=${if (swGameMode.isChecked) "3G" else "4G"}")
-            appendLine("METAL_BRIDGE=${if (cfg.metalEnabled) "1" else "0"}")
-            appendLine("STOREFRONT=${if (cfg.storefrontEnabled) "1" else "0"}")
-            appendLine("USE_TEMPROOT=${if (cfg.tempRootEnabled) "1" else "0"}")
-            appendLine("ANDROID_BRIDGE_URL=http://10.0.2.2:8098")
-        }
-        envFile.writeText(envContent)
-
-        val switcher = listOf(
-            File("/data/local/tmp/ios-hyper-vm-gsi/bin/gsi-switch.sh"),
-            File(dir, "bin/gsi-switch.sh")
-        ).firstOrNull { it.exists() }
-
-        if (switcher == null) {
-            appendLog("Подожди 2 сек пока распакуется встроенная база APK...")
-            return
-        }
-
+        // 2. Built-in Standalone QEMU VM mode (ZERO Termux, ZERO Python, ZERO AVNC!)
+        val qemuBin = File(nativeDir, "libqemu_system_aarch64.so")
+        val qlibsDir = File(filesDir, "qemu-libs")
+        val kernel = File(dir, "boot/mach.development.bcm2837")
+        val loader = File(dir, "boot/loader.efi")
+        val uefiFd = File(dir, "boot/QEMU_EFI.fd")
+        val rootApfs = File(dir, "images/root26-darwin.apfs")
         val sysImg = listOf(
-            File("/data/local/tmp/ios-hyper-vm-gsi/images/system27.apfs"),
-            File(dir, "images/system27.apfs")
+            File(dir, "images/system27.apfs"),
+            File("/data/local/tmp/ios-hyper-vm-gsi/images/system27.apfs")
         ).firstOrNull { it.exists() }
 
+        if (!qemuBin.exists() || !qlibsDir.exists() || !kernel.exists() || !uefiFd.exists()) {
+            appendLog("Подожди пару секунд — распаковывается встроенный QEMU 11.1.4...")
+            return
+        }
         if (sysImg == null) {
-            appendLog("Встроенная база (XNU ядро + UEFI + Ramdisk) готова, но нужен system27.apfs (или скачай IPSW выше и распакуй в images/system27.apfs).")
+            appendLog("Встроенный QEMU + XNU готовы, нужен system27.apfs в ${dir.absolutePath}/images/system27.apfs")
             return
         }
 
-        appendLog("Запуск ${cfg.osTarget.uppercase(Locale.US)} (${cfg.uefiMode.uppercase(Locale.US)} UEFI, MobileGestalt=${cfg.deviceClass})...")
-        // Open built-in fullscreen standalone-OS display (no Android status bar / no AVNC needed!)
-        startActivity(Intent(this, DisplayActivity::class.java))
+        appendLog("Запуск встроенного QEMU 11.1.4 (без Termux, 3 ГБ RAM, MTTCG)...")
         btnLaunch.isEnabled = false
+        startActivity(Intent(this, DisplayActivity::class.java))
+
         bg.execute {
             try {
-                val cmd = "set -a; . '${envFile.absolutePath}'; set +a; sh '${switcher.absolutePath}'"
-                val pb = if (cfg.tempRootEnabled) {
-                    ProcessBuilder("su", "-c", cmd)
-                } else {
-                    ProcessBuilder("sh", "-c", cmd)
+                val work = File(filesDir, "vm-run").apply { mkdirs() }
+                val espBoot = File(work, "esp/EFI/BOOT").apply { mkdirs() }
+                loader.copyTo(File(espBoot, "BOOTAA64.EFI"), overwrite = true)
+
+                val varsFd = File(work, "vars.fd")
+                if (!varsFd.exists() || varsFd.length() != 64L * 1024 * 1024) {
+                    RandomAccessFile(varsFd, "rw").use { it.setLength(64L * 1024 * 1024) }
                 }
-                pb.redirectErrorStream(true)
+
+                val hasKvm = File("/dev/kvm").canRead() && File("/dev/kvm").canWrite()
+                val accel = if (hasKvm) "kvm" else "tcg,thread=multi,tb-size=512"
+                val cpuModel = if (hasKvm) "host" else "max"
+                val cpus = 4
+                val mem = if (swGameMode.isChecked) "3G" else "4G"
+                val mgArg = if (cfg.deviceClass.equals("iPad", true)) "mg_device_class=iPad" else ""
+                val cmdline = "cpus=$cpus slto_us=30000000 tlto_us=30000000 virtio_net=1 virtio_input=1 virtio_blk=1 rd=md0 launchd_unsecure_cache=1 gpu=0 island=0 $mgArg"
+
+                val payload = File(work, "payload.bin")
+                buildPayloadBin(payload, kernel, rootApfs, cmdline)
+
+                val args = listOf(
+                    qemuBin.absolutePath,
+                    "-M", "virt,gic-version=3",
+                    "-cpu", cpuModel,
+                    "-smp", cpus.toString(),
+                    "-m", mem,
+                    "-accel", accel,
+                    "-drive", "if=pflash,format=raw,readonly=on,file=${uefiFd.absolutePath}",
+                    "-drive", "if=pflash,format=raw,file=${varsFd.absolutePath}",
+                    "-drive", "file=fat:rw:${File(work, "esp").absolutePath},format=raw,if=virtio",
+                    "-device", "virtio-rng-pci",
+                    "-device", "ramfb",
+                    "-device", "loader,file=${payload.absolutePath},addr=0x50000000,force-raw=on",
+                    "-display", "vnc=127.0.0.1:0",
+                    "-serial", "file:${File(work, "ios-vm.log").absolutePath}",
+                    "-global", "virtio-mmio.force-legacy=false",
+                    "-netdev", "user,id=net0",
+                    "-device", "virtio-net-device,netdev=net0",
+                    "-device", "virtio-keyboard-device",
+                    "-device", "virtio-tablet-device",
+                    "-object", "iothread,id=io0",
+                    "-drive", "file=${sysImg.absolutePath},format=raw,if=none,id=disk0,readonly=on,cache=unsafe,aio=threads",
+                    "-device", "virtio-blk-device,drive=disk0,iothread=io0",
+                    "-no-reboot"
+                )
+                val pb = ProcessBuilder(args).redirectErrorStream(true)
+                pb.environment()["LD_LIBRARY_PATH"] = "${qlibsDir.absolutePath}:$nativeDir"
+                pb.environment()["TMPDIR"] = work.absolutePath
                 val proc = pb.start()
                 proc.inputStream.bufferedReader().forEachLine { line -> appendLog(line) }
                 val code = proc.waitFor()
-                appendLog("Сессия завершена (код $code).")
+                appendLog("QEMU завершён (код $code).")
             } catch (e: Exception) {
-                appendLog("Ошибка запуска: ${e.message}")
+                appendLog("Ошибка запуска встроенного QEMU: ${e.message}")
             } finally {
                 ui.post { btnLaunch.isEnabled = true }
             }
