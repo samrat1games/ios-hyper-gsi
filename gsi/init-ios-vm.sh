@@ -13,10 +13,15 @@ UEFI_FD=${UEFI_FD:-$BASE/boot/QEMU_EFI.fd}
 ROOT_APFS=${ROOT_APFS:-$BASE/images/root26-darwin.apfs}
 SYSTEM_APFS=${SYSTEM_APFS:-$BASE/images/system27.apfs}
 MKPAYLOAD=${MKPAYLOAD:-$BASE/bin/mkpayload.py}
-LOG=${LOG:-/tmp/ios-hyper-vm.log}
-MON=${MON:-/tmp/ios-hyper-vm.mon}
+TMP_DIR=${TMPDIR:-/tmp}
+[ -d "$TMP_DIR" ] || TMP_DIR=/data/local/tmp
+LOG=${LOG:-$TMP_DIR/ios-hyper-vm.log}
+MON=${MON:-$TMP_DIR/ios-hyper-vm.mon}
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="/data/data/com.termux/files/usr/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+if [ -d /data/data/com.termux/files/usr/lib ]; then
+	export LD_LIBRARY_PATH="/data/data/com.termux/files/usr/lib:${LD_LIBRARY_PATH:-}"
+fi
 QEMU=${QEMU:-$(command -v qemu-system-aarch64 || true)}
 [ -n "$QEMU" ] || { echo "init-ios-vm: qemu-system-aarch64 not found (Android Termux: pkg install qemu-system-aarch64-headless)" >&2; exit 1; }
 for f in "$KERNEL" "$LOADER" "$UEFI_FD" "$ROOT_APFS" "$SYSTEM_APFS"; do
@@ -77,7 +82,7 @@ if [ -f "$BRIDGE_SCRIPT" ] && ! (echo >/dev/tcp/127.0.0.1/8098) 2>/dev/null; the
 	BRIDGE_PID=$!
 fi
 
-W=$(mktemp -d)
+W=$(mktemp -d "$TMP_DIR/ios-hyper.XXXXXX")
 trap 'rm -rf "$W"; [ -n "$BRIDGE_PID" ] && kill "$BRIDGE_PID" 2>/dev/null || true' EXIT
 mkdir -p "$W/esp/EFI/BOOT"
 cp "$LOADER" "$W/esp/EFI/BOOT/BOOTAA64.EFI"

@@ -11,6 +11,11 @@
 #   5. Hold Volume Up + Volume Down (2s) at any time to cleanly return to Android.
 set -eu
 
+export PATH="/data/data/com.termux/files/usr/bin:$PATH"
+if [ -d /data/data/com.termux/files/usr/lib ]; then
+	export LD_LIBRARY_PATH="/data/data/com.termux/files/usr/lib:${LD_LIBRARY_PATH:-}"
+fi
+
 HERE=$(cd "$(dirname "$0")" && pwd)
 BASE=${IOS_HYPER_GSI_DIR:-$(cd "$HERE/.." && pwd)}
 PAUSE_ANDROID_UI=${PAUSE_ANDROID_UI:-0}   # set to 1 on rooted Android for maximum RAM/CPU
