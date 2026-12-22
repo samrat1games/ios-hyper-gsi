@@ -90,7 +90,22 @@ if [ ! -s "$ID_FILE" ]; then
 fi
 IDENTITY_SEED=$(tr -d ' \r\n' < "$ID_FILE")
 
-CMDLINE="cpus=$CPUS identity=$IDENTITY_SEED slto_us=30000000 tlto_us=30000000 virtio_net=1 virtio_input=1 virtio_blk=1 rd=md0 launchd_unsecure_cache=1 gpu=0 island=0 ${BOOT_ARGS_EXTRA:-}"
+OS_TARGET=${OS_TARGET:-ios}
+UEFI_MODE=${UEFI_MODE:-hakios}
+DEVICE_CLASS=${DEVICE_CLASS:-iphone}
+METAL_BRIDGE=${METAL_BRIDGE:-0}
+
+# Select UEFI loader (HakiOS UEFI vs UniXNU UEFI if staged under $BASE/boot/unixnu-loader.efi)
+if [ "$UEFI_MODE" = "unixnu" ] && [ -f "$BASE/boot/unixnu-loader.efi" ]; then
+	LOADER="$BASE/boot/unixnu-loader.efi"
+fi
+
+MG_EXTRA_ARGS=""
+if [ "$DEVICE_CLASS" = "ipad" ]; then
+	MG_EXTRA_ARGS="mg_device_class=iPad"
+fi
+
+CMDLINE="cpus=$CPUS identity=$IDENTITY_SEED slto_us=30000000 tlto_us=30000000 virtio_net=1 virtio_input=1 virtio_blk=1 rd=md0 launchd_unsecure_cache=1 gpu=$METAL_BRIDGE island=0 $MG_EXTRA_ARGS ${BOOT_ARGS_EXTRA:-}"
 python3 "$MKPAYLOAD" -o "$W/payload.bin" \
 	"kernel=$KERNEL" \
 	"ramdisk=$ROOT_APFS" \
