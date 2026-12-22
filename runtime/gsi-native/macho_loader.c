@@ -1,6 +1,7 @@
 /*
  * runtime/gsi-native/macho_loader.c
- * Maps a real 64-bit ARM64 iOS Mach-O binary directly into Linux ARM64 virtual memory.
+ * Maps a real 64-bit ARM64 iOS Mach-O binary into Linux ARM64 virtual memory
+ * with 16 KB page alignment (required for iOS adrp relocations) and LC_LOAD_DYLINKER parsing.
  */
 #define _GNU_SOURCE
 #include "macho_loader.h"
@@ -14,15 +15,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define MH_MAGIC_64     0xfeedfacfu
-#define CPU_TYPE_ARM64  0x0100000cu
-#define LC_SEGMENT_64   0x19u
-#define LC_UNIXTHREAD   0x05u
-#define LC_MAIN         0x80000028u
+#define MH_MAGIC_64       0xfeedfacfu
+#define CPU_TYPE_ARM64    0x0100000cu
+#define LC_SEGMENT_64     0x19u
+#define LC_UNIXTHREAD     0x05u
+#define LC_LOAD_DYLINKER  0x0eu
+#define LC_MAIN           0x80000028u
 
-#define VM_PROT_READ    1
-#define VM_PROT_WRITE   2
-#define VM_PROT_EXECUTE 4
+#define IOS_PAGE_SIZE     0x4000ULL /* 16 KB iOS ARM64 page size */
+
+#define VM_PROT_READ      1
+#define VM_PROT_WRITE     2
+#define VM_PROT_EXECUTE   4
 
 typedef struct {
     uint32_t magic;
@@ -60,6 +64,12 @@ typedef struct {
     uint64_t entryoff;
     uint64_t stacksize;
 } entry_point_command_t;
+
+typedef struct {
+    uint32_t cmd;
+    uint32_t cmdsize;
+    uint32_t name_offset;
+} dylinker_command_t;
 
 static int
 vmprot_to_linux(uint32_t p)
@@ -131,10 +141,17 @@ gsi_macho_load(const char *path, gsi_macho_image_t *out)
             entry_off = ep->entryoff;
             has_entry_off = 1;
         } else if (lc->cmd == LC_UNIXTHREAD && lc->cmdsize >= 16 + 33 * 8) {
-            /* ARM_THREAD_STATE64: pc is at index 32 */
             const uint64_t *regs = (const uint64_t *)(cursor + 16);
             entry_va = regs[32];
             has_entry_va = 1;
+        } else if (lc->cmd == LC_LOAD_DYLINKER) {
+            const dylinker_command_t *dl = (const dylinker_command_t *)cursor;
+            if (dl->name_offset < lc->cmdsize) {
+                size_t maxlen = lc->cmdsize - dl->name_offset;
+                if (maxlen >= sizeof(out->dylinker)) maxlen = sizeof(out->dylinker) - 1;
+                memcpy(out->dylinker, cursor + dl->name_offset, maxlen);
+                out->dylinker[maxlen] = '\0';
+            }
         }
         cursor += lc->cmdsize;
     }
@@ -145,23 +162,25 @@ gsi_macho_load(const char *path, gsi_macho_image_t *out)
         return -1;
     }
 
-    size_t pagesz = (size_t)sysconf(_SC_PAGESIZE);
-    uint64_t aligned_min = min_va & ~(uint64_t)(pagesz - 1);
-    uint64_t aligned_max = (max_va + pagesz - 1) & ~(uint64_t)(pagesz - 1);
+    size_t host_pagesz = (size_t)sysconf(_SC_PAGESIZE);
+    uint64_t aligned_min = min_va & ~(IOS_PAGE_SIZE - 1);
+    uint64_t aligned_max = (max_va + IOS_PAGE_SIZE - 1) & ~(IOS_PAGE_SIZE - 1);
     size_t span = (size_t)(aligned_max - aligned_min);
 
-    void *base = mmap(NULL, span, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) {
+    /* Over-allocate by 16 KB so we can guarantee 16 KB alignment for iOS adrp */
+    void *raw = mmap(NULL, span + IOS_PAGE_SIZE, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
         perror("[gsi-native] mmap image");
         free(filebuf);
         return -1;
     }
 
-    uintptr_t bias = (uintptr_t)base - (uintptr_t)aligned_min;
+    uintptr_t aligned_base = ((uintptr_t)raw + IOS_PAGE_SIZE - 1) & ~(uintptr_t)(IOS_PAGE_SIZE - 1);
+    uintptr_t bias = aligned_base - (uintptr_t)aligned_min;
     out->load_bias = bias;
-    out->image_lo = (uintptr_t)base;
-    out->image_hi = (uintptr_t)base + span;
+    out->image_lo = aligned_base;
+    out->image_hi = aligned_base + span;
 
     cursor = filebuf + sizeof(mach_header_64_t);
     for (uint32_t i = 0; i < hdr->ncmds; i++) {
@@ -176,8 +195,8 @@ gsi_macho_load(const char *path, gsi_macho_image_t *out)
             if (seg->filesize > 0 && seg->fileoff + seg->filesize <= (uint64_t)st.st_size) {
                 memcpy((void *)dst, filebuf + seg->fileoff, (size_t)seg->filesize);
             }
-            uintptr_t p_lo = dst & ~(pagesz - 1);
-            uintptr_t p_hi = (dst + (size_t)seg->vmsize + pagesz - 1) & ~(pagesz - 1);
+            uintptr_t p_lo = dst & ~(host_pagesz - 1);
+            uintptr_t p_hi = (dst + (size_t)seg->vmsize + host_pagesz - 1) & ~(host_pagesz - 1);
             int prot = vmprot_to_linux(seg->initprot);
             if (prot & PROT_EXEC) {
                 __builtin___clear_cache((char *)p_lo, (char *)p_hi);
@@ -189,12 +208,13 @@ gsi_macho_load(const char *path, gsi_macho_image_t *out)
 
     out->code_lo = bias + (uintptr_t)text_va;
     out->code_hi = out->code_lo + (size_t)text_size;
+    out->mh_addr = out->code_lo;
     if (has_entry_off) {
         out->entry_addr = out->code_lo + (uintptr_t)entry_off;
     } else if (has_entry_va) {
         out->entry_addr = bias + (uintptr_t)entry_va;
-    } else {
-        fprintf(stderr, "[gsi-native] no LC_MAIN or LC_UNIXTHREAD entry point\n");
+    } else if (out->dylinker[0] == '\0') {
+        fprintf(stderr, "[gsi-native] no entry point and no LC_LOAD_DYLINKER\n");
         free(filebuf);
         return -1;
     }
