@@ -27,6 +27,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvFormFactorBadge: TextView
     private lateinit var tvTelemetry: TextView
     private lateinit var tvLog: TextView
+    private lateinit var toggleEngine: MaterialButtonToggleGroup
     private lateinit var toggleOs: MaterialButtonToggleGroup
     private lateinit var toggleUefi: MaterialButtonToggleGroup
     private lateinit var toggleDeviceClass: MaterialButtonToggleGroup
@@ -77,6 +78,7 @@ class MainActivity : AppCompatActivity() {
         tvFormFactorBadge = findViewById(R.id.tvFormFactorBadge)
         tvTelemetry = findViewById(R.id.tvTelemetry)
         tvLog = findViewById(R.id.tvLog)
+        toggleEngine = findViewById(R.id.toggleEngine)
         toggleOs = findViewById(R.id.toggleOs)
         toggleUefi = findViewById(R.id.toggleUefi)
         toggleDeviceClass = findViewById(R.id.toggleDeviceClass)
@@ -93,6 +95,9 @@ class MainActivity : AppCompatActivity() {
 
         updateBadgesAndLabels()
 
+        toggleEngine.addOnButtonCheckedListener { _, _, isChecked ->
+            if (isChecked) updateBadgesAndLabels()
+        }
         toggleOs.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (isChecked) {
                 if (checkedId == R.id.btnOsMacos) {
@@ -165,7 +170,8 @@ class MainActivity : AppCompatActivity() {
         val cfg = currentConfig()
         val formLabel = if (isPhysicalTablet) "Планшет" else "Телефон"
         tvFormFactorBadge.text = "$formLabel (${resources.configuration.smallestScreenWidthDp}dp) • MobileGestalt: ${cfg.deviceClass} • UEFI: ${cfg.uefiMode.uppercase(Locale.US)}"
-        btnLaunch.text = if (cfg.osTarget == "macos") "Запустить macOS (UniXNU)" else "Запустить iOS (${cfg.deviceClass})"
+        val engineLabel = if (toggleEngine.checkedButtonId == R.id.btnEngineNative) "Native" else "VM"
+        btnLaunch.text = if (cfg.osTarget == "macos") "Запустить macOS ($engineLabel)" else "Запустить iOS (${cfg.deviceClass} • $engineLabel)"
         if (!downloading.get()) {
             btnDownload.text = if (cfg.osTarget == "macos") {
                 "Скачать macOS IPSW с серверов Apple"
@@ -192,16 +198,26 @@ class MainActivity : AppCompatActivity() {
         bg.execute {
             try {
                 val outRoot = runtimeDir()
-                val marker = File(outRoot, ".base-v1-extracted")
+                val marker = File(outRoot, ".base-v2-extracted")
                 val kernel = File(outRoot, "boot/mach.development.bcm2837")
-                if (marker.exists() && kernel.exists()) {
-                    appendLog("Встроенная база готова: XNU 12377 + UEFI + Ramdisk (${kernel.length() / (1024 * 1024)} МБ)")
+                val nativeBin = File(filesDir, "gsi-native")
+                if (marker.exists() && kernel.exists() && nativeBin.exists()) {
+                    appendLog("Встроенная база готова: gsi-native + XNU 12377 + UEFI + Ramdisk")
                     return@execute
                 }
-                appendLog("Распаковка встроенной базы из APK (XNU ядро + UEFI + Ramdisk)...")
+                appendLog("Распаковка встроенной базы из APK (gsi-native + XNU + UEFI + Ramdisk)...")
                 copyAssetDir("base", outRoot)
+                // Copy native ARM64 binaries to executable app filesDir (Android blocks exec on /sdcard)
+                File(outRoot, "bin/gsi-native").takeIf { it.exists() }?.let { src ->
+                    src.copyTo(nativeBin, overwrite = true)
+                    nativeBin.setExecutable(true, false)
+                }
+                File(outRoot, "bin/test-ios-stage3").takeIf { it.exists() }?.let { src ->
+                    val dst = File(filesDir, "test-ios-stage3")
+                    src.copyTo(dst, overwrite = true)
+                }
                 marker.writeText("ok\n")
-                appendLog("База распакована: XNU 12377 + loader.efi + root26-darwin.apfs готовы!")
+                appendLog("База распакована: gsi-native (без QEMU) + XNU 12377 + loader.efi готовы!")
             } catch (e: Exception) {
                 appendLog("Ошибка распаковки встроенной базы: ${e.message}")
             }
@@ -350,6 +366,50 @@ class MainActivity : AppCompatActivity() {
     private fun launchGuestOs() {
         val cfg = currentConfig()
         val dir = runtimeDir()
+
+        // Native mode (gsi-native): runs real iOS ARM64 Mach-O directly on Android Linux CPU (ZERO QEMU!)
+        if (toggleEngine.checkedButtonId == R.id.btnEngineNative) {
+            val nativeBin = File(filesDir, "gsi-native")
+            val machoTarget = listOf(
+                File(dir, "native/app.macho"),
+                File(filesDir, "test-ios-stage3")
+            ).firstOrNull { it.exists() }
+            if (!nativeBin.exists() || machoTarget == null) {
+                appendLog("Подожди 2 сек пока распакуется gsi-native...")
+                return
+            }
+            appendLog("Запуск Native (gsi-native, без QEMU, MobileGestalt=${cfg.deviceClass})...")
+            btnLaunch.isEnabled = false
+            bg.execute {
+                try {
+                    val pb = if (cfg.tempRootEnabled) {
+                        ProcessBuilder(
+                            "su", "-c",
+                            "cp '${nativeBin.absolutePath}' /data/local/tmp/gsi-native && chmod +x /data/local/tmp/gsi-native && " +
+                                "/data/local/tmp/gsi-native --root '${dir.absolutePath}' --class '${cfg.deviceClass}' '${machoTarget.absolutePath}'"
+                        )
+                    } else {
+                        ProcessBuilder(
+                            nativeBin.absolutePath,
+                            "--root", dir.absolutePath,
+                            "--class", cfg.deviceClass,
+                            machoTarget.absolutePath
+                        )
+                    }
+                    pb.redirectErrorStream(true)
+                    val proc = pb.start()
+                    proc.inputStream.bufferedReader().forEachLine { line -> appendLog(line) }
+                    val code = proc.waitFor()
+                    appendLog("Native-сессия завершена (код $code).")
+                } catch (e: Exception) {
+                    appendLog("Ошибка gsi-native: ${e.message}")
+                } finally {
+                    ui.post { btnLaunch.isEnabled = true }
+                }
+            }
+            return
+        }
+
         val envFile = File(dir, "runtime.env")
         val envContent = buildString {
             appendLine("IOS_HYPER_GSI_DIR=${dir.absolutePath}")
