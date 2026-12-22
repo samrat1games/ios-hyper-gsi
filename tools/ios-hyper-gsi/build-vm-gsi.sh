@@ -47,10 +47,10 @@ cp "$REPO/arch/arm64/boot/loader.efi" "$OUT/boot/loader.efi"
 cp "$KERNEL" "$OUT/boot/mach.development.bcm2837"
 cp "$UEFI_FD" "$OUT/boot/QEMU_EFI.fd"
 cp "$REPO/gsi/init-ios-vm.sh" "$OUT/bin/init-ios-vm.sh"
-cp "$REPO/gsi/oneios-switch.sh" "$OUT/bin/oneios-switch.sh"
+cp "$REPO/gsi/gsi-switch.sh" "$OUT/bin/gsi-switch.sh"
 cp "$REPO/gsi/android-bridge-host.py" "$OUT/bin/android-bridge-host.py"
 cp "$REPO/arch/arm64/boot/mkpayload.py" "$OUT/bin/mkpayload.py"
-chmod +x "$OUT/bin/init-ios-vm.sh" "$OUT/bin/oneios-switch.sh" "$OUT/bin/android-bridge-host.py" "$OUT/bin/mkpayload.py"
+chmod +x "$OUT/bin/init-ios-vm.sh" "$OUT/bin/gsi-switch.sh" "$OUT/bin/android-bridge-host.py" "$OUT/bin/mkpayload.py"
 
 if [ -f "$IOS/root26-darwin.apfs" ]; then
 	cp "$IOS/root26-darwin.apfs" "$OUT/images/root26-darwin.apfs"
