@@ -1,5 +1,6 @@
 package com.ioshyper.gsi
 
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -446,6 +447,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         appendLog("Запуск ${cfg.osTarget.uppercase(Locale.US)} (${cfg.uefiMode.uppercase(Locale.US)} UEFI, MobileGestalt=${cfg.deviceClass})...")
+        // Open built-in fullscreen standalone-OS display (no Android status bar / no AVNC needed!)
+        startActivity(Intent(this, DisplayActivity::class.java))
         btnLaunch.isEnabled = false
         bg.execute {
             try {
