@@ -38,8 +38,8 @@ if [ -z "${QEMU_ACCEL:-}" ]; then
 		QEMU_ACCEL="kvm"
 		QEMU_CPU=${QEMU_CPU:-host}
 	else
-		QEMU_ACCEL="tcg,tb-size=384"
-		QEMU_CPU=${QEMU_CPU:-cortex-a76}
+		QEMU_ACCEL="tcg,thread=multi,tb-size=512"
+		QEMU_CPU=${QEMU_CPU:-max}
 	fi
 fi
 
