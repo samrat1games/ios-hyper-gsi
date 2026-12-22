@@ -11,14 +11,16 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.zip.ZipInputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
@@ -40,6 +42,8 @@ class MainActivity : AppCompatActivity() {
     private val bg = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
     private val logLines = ArrayDeque<String>()
+    private val downloading = AtomicBoolean(false)
+    private val cancelDownload = AtomicBoolean(false)
 
     private val isPhysicalTablet: Boolean
         get() = resources.configuration.smallestScreenWidthDp >= 600
@@ -104,11 +108,19 @@ class MainActivity : AppCompatActivity() {
             if (isChecked) updateBadgesAndLabels()
         }
 
-        btnDownload.setOnClickListener { downloadFromServers() }
+        btnDownload.setOnClickListener {
+            if (downloading.get()) {
+                cancelDownload.set(true)
+                appendLog("Пауза загрузки IPSW (прогресс сохранён для докачки)...")
+            } else {
+                downloadAppleIpsw()
+            }
+        }
         btnLaunch.setOnClickListener { launchGuestOs() }
 
-        appendLog("Android API Bridge запущен на 127.0.0.1:8098")
+        appendLog("Android API Bridge активен на 127.0.0.1:8098")
         appendLog("Устройство: ${Build.MANUFACTURER} ${Build.MODEL} (${if (isPhysicalTablet) "Планшет -> iPad" else "Телефон -> iPhone"})")
+        extractEmbeddedBase()
     }
 
     override fun onResume() {
@@ -123,6 +135,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        cancelDownload.set(true)
         bridgeServer.stop()
         bg.shutdownNow()
     }
@@ -153,6 +166,13 @@ class MainActivity : AppCompatActivity() {
         val formLabel = if (isPhysicalTablet) "Планшет" else "Телефон"
         tvFormFactorBadge.text = "$formLabel (${resources.configuration.smallestScreenWidthDp}dp) • MobileGestalt: ${cfg.deviceClass} • UEFI: ${cfg.uefiMode.uppercase(Locale.US)}"
         btnLaunch.text = if (cfg.osTarget == "macos") "Запустить macOS (UniXNU)" else "Запустить iOS (${cfg.deviceClass})"
+        if (!downloading.get()) {
+            btnDownload.text = if (cfg.osTarget == "macos") {
+                "Скачать macOS IPSW с серверов Apple"
+            } else {
+                "Скачать iOS IPSW с серверов Apple"
+            }
+        }
     }
 
     private fun runtimeDir(): File {
@@ -161,85 +181,168 @@ class MainActivity : AppCompatActivity() {
         return dir
     }
 
-    private fun downloadFromServers() {
-        val cfg = currentConfig()
-        val urlStr = if (cfg.osTarget == "macos" || cfg.uefiMode == "unixnu") {
-            "https://github.com/UniXNU/UniXNU/archive/refs/heads/main.zip"
-        } else {
-            "https://github.com/samrat1games/ios-hyper-gsi/archive/refs/heads/main.zip"
-        }
-        val targetName = if (cfg.osTarget == "macos" || cfg.uefiMode == "unixnu") "unixnu-main.zip" else "ios-hyper-gsi-main.zip"
-
-        btnDownload.isEnabled = false
-        progressDownload.visibility = View.VISIBLE
-        progressDownload.isIndeterminate = true
-        appendLog("Скачиваю с GitHub: $urlStr")
-
+    /**
+     * Unpacks the built-in boot base embedded directly inside the APK (assets/base/):
+     * - boot/mach.development.bcm2837 (XNU 12377.121.6 kernel)
+     * - boot/loader.efi (HakiOS 3 GB RAM UEFI loader)
+     * - images/root26-darwin.apfs (/hakios ramdisk with gamemoded, android_bridged, installerd, TrollStore)
+     * - bin/{gsi-switch.sh, init-ios-vm.sh, android-bridge-host.py, mkpayload.py}
+     */
+    private fun extractEmbeddedBase() {
         bg.execute {
             try {
-                val outDir = runtimeDir()
-                val zipFile = File(outDir, targetName)
-                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    connectTimeout = 15000
-                    readTimeout = 30000
+                val outRoot = runtimeDir()
+                val marker = File(outRoot, ".base-v1-extracted")
+                val kernel = File(outRoot, "boot/mach.development.bcm2837")
+                if (marker.exists() && kernel.exists()) {
+                    appendLog("Встроенная база готова: XNU 12377 + UEFI + Ramdisk (${kernel.length() / (1024 * 1024)} МБ)")
+                    return@execute
                 }
-                val total = conn.contentLengthLong
-                if (total > 0) {
-                    ui.post {
-                        progressDownload.isIndeterminate = false
-                        progressDownload.max = 100
-                    }
-                }
-                BufferedInputStream(conn.inputStream).use { input ->
-                    FileOutputStream(zipFile).use { output ->
-                        val buf = ByteArray(16384)
-                        var downloaded = 0L
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            downloaded += n
-                            if (total > 0) {
-                                val pct = ((downloaded * 100) / total).toInt()
-                                ui.post { progressDownload.progress = pct }
-                            }
-                        }
-                    }
-                }
-                appendLog("Скачано: ${zipFile.name} (${zipFile.length() / 1024} КБ). Распаковываю...")
-                unzip(zipFile, outDir)
-                appendLog("Готово! Файлы распакованы в ${outDir.absolutePath}")
+                appendLog("Распаковка встроенной базы из APK (XNU ядро + UEFI + Ramdisk)...")
+                copyAssetDir("base", outRoot)
+                marker.writeText("ok\n")
+                appendLog("База распакована: XNU 12377 + loader.efi + root26-darwin.apfs готовы!")
             } catch (e: Exception) {
-                appendLog("Ошибка загрузки: ${e.message}")
-            } finally {
-                ui.post {
-                    btnDownload.isEnabled = true
-                    progressDownload.visibility = View.GONE
-                }
+                appendLog("Ошибка распаковки встроенной базы: ${e.message}")
             }
         }
     }
 
-    private fun unzip(zipFile: File, destDir: File) {
-        ZipInputStream(BufferedInputStream(zipFile.inputStream())).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                val outFile = File(destDir, entry.name)
-                if (!outFile.canonicalPath.startsWith(destDir.canonicalPath)) {
-                    throw SecurityException("Zip traversal blocked")
+    private fun copyAssetDir(assetPath: String, destDir: File) {
+        val items = assets.list(assetPath) ?: return
+        if (items.isEmpty()) {
+            destDir.parentFile?.mkdirs()
+            assets.open(assetPath).use { input ->
+                FileOutputStream(destDir).use { output ->
+                    input.copyTo(output)
                 }
-                if (entry.isDirectory) {
-                    outFile.mkdirs()
-                } else {
-                    outFile.parentFile?.mkdirs()
-                    FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
-                    if (outFile.name.endsWith(".sh") || outFile.name.endsWith(".py")) {
-                        outFile.setExecutable(true, false)
+            }
+            if (destDir.name.endsWith(".sh") || destDir.name.endsWith(".py")) {
+                destDir.setExecutable(true, false)
+            }
+        } else {
+            destDir.mkdirs()
+            for (child in items) {
+                copyAssetDir("$assetPath/$child", File(destDir, child))
+            }
+        }
+    }
+
+    private fun downloadAppleIpsw() {
+        val cfg = currentConfig()
+        val isMac = cfg.osTarget == "macos"
+        val apiUrl = if (isMac) {
+            "https://api.ipsw.me/v4/device/VirtualMac2,1?type=ipsw"
+        } else {
+            "https://api.ipsw.me/v4/device/iPhone12,1?type=ipsw"
+        }
+
+        downloading.set(true)
+        cancelDownload.set(false)
+        ui.post {
+            btnDownload.text = "Пауза загрузки IPSW"
+            progressDownload.visibility = View.VISIBLE
+            progressDownload.isIndeterminate = true
+        }
+        appendLog("Запрашиваю актуальный ${if (isMac) "macOS" else "iOS"} IPSW с серверов Apple...")
+
+        bg.execute {
+            try {
+                val metaConn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 15000
+                }
+                val metaJson = metaConn.inputStream.bufferedReader().use { it.readText() }
+                val fw = JSONObject(metaJson).getJSONArray("firmwares").getJSONObject(0)
+                val version = fw.getString("version")
+                val buildId = fw.getString("buildid")
+                val ipswUrl = fw.getString("url")
+                val totalBytes = fw.optLong("filesize", 0L)
+
+                val ipswDir = File(runtimeDir(), "ipsw").apply { mkdirs() }
+                val outFile = File(ipswDir, "${if (isMac) "macos" else "ios"}-${version}-${buildId}.ipsw")
+                val existing = if (outFile.exists()) outFile.length() else 0L
+
+                appendLog(
+                    String.format(
+                        Locale.US,
+                        "Найден %s %s (%s) — %.2f ГБ (CDN Apple)",
+                        if (isMac) "macOS" else "iOS",
+                        version,
+                        buildId,
+                        totalBytes / 1e9
+                    )
+                )
+
+                if (totalBytes > 0 && existing >= totalBytes) {
+                    appendLog("IPSW уже полностью скачан: ${outFile.name}")
+                    return@execute
+                }
+
+                val conn = (URL(ipswUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    if (existing > 0) {
+                        setRequestProperty("Range", "bytes=$existing-")
+                        appendLog("Докачка с ${existing / (1024 * 1024)} МБ...")
                     }
                 }
-                zis.closeEntry()
-                entry = zis.nextEntry
+                val code = conn.responseCode
+                val resuming = (code == 206 && existing > 0)
+                val fullTotal = if (totalBytes > 0) totalBytes else (existing + conn.contentLengthLong)
+
+                ui.post {
+                    progressDownload.isIndeterminate = false
+                    progressDownload.max = 100
+                }
+
+                RandomAccessFile(outFile, "rw").use { raf ->
+                    if (resuming) raf.seek(existing) else raf.setLength(0)
+                    BufferedInputStream(conn.inputStream, 65536).use { input ->
+                        val buf = ByteArray(65536)
+                        var written = if (resuming) existing else 0L
+                        var lastUiMs = System.currentTimeMillis()
+                        var lastBytes = written
+                        while (!cancelDownload.get()) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            raf.write(buf, 0, n)
+                            written += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiMs >= 600) {
+                                val dtSec = (now - lastUiMs) / 1000.0
+                                val mbps = if (dtSec > 0) ((written - lastBytes) / (1024.0 * 1024.0)) / dtSec else 0.0
+                                val pct = if (fullTotal > 0) ((written * 100) / fullTotal).toInt() else 0
+                                ui.post {
+                                    progressDownload.progress = pct
+                                    btnDownload.text = String.format(
+                                        Locale.US,
+                                        "Пауза (%d%% • %.1f МБ/с)",
+                                        pct,
+                                        mbps
+                                    )
+                                }
+                                lastUiMs = now
+                                lastBytes = written
+                            }
+                        }
+                    }
+                }
+
+                if (cancelDownload.get()) {
+                    appendLog("Загрузка поставлена на паузу (${outFile.length() / (1024 * 1024)} МБ сохранено).")
+                } else {
+                    appendLog("IPSW скачан: ${outFile.absolutePath}")
+                }
+            } catch (e: Exception) {
+                appendLog("Ошибка загрузки IPSW: ${e.message}")
+            } finally {
+                downloading.set(false)
+                ui.post {
+                    progressDownload.visibility = View.GONE
+                    updateBadgesAndLabels()
+                }
             }
         }
     }
@@ -249,6 +352,7 @@ class MainActivity : AppCompatActivity() {
         val dir = runtimeDir()
         val envFile = File(dir, "runtime.env")
         val envContent = buildString {
+            appendLine("IOS_HYPER_GSI_DIR=${dir.absolutePath}")
             appendLine("OS_TARGET=${cfg.osTarget}")
             appendLine("UEFI_MODE=${cfg.uefiMode}")
             appendLine("DEVICE_CLASS=${cfg.deviceClass.lowercase(Locale.US)}")
@@ -261,39 +365,43 @@ class MainActivity : AppCompatActivity() {
         }
         envFile.writeText(envContent)
 
-        appendLog("Конфиг записан: OS=${cfg.osTarget}, UEFI=${cfg.uefiMode}, MobileGestalt=${cfg.deviceClass}, TempRoot=${cfg.tempRootEnabled}")
-
         val switcher = listOf(
             File("/data/local/tmp/ios-hyper-vm-gsi/bin/gsi-switch.sh"),
-            File(dir, "ios-hyper-gsi-main/gsi/gsi-switch.sh"),
             File(dir, "bin/gsi-switch.sh")
         ).firstOrNull { it.exists() }
 
         if (switcher == null) {
-            appendLog("Рантайм не найден локально — нажми «Скачать с серверов (GitHub)» или положи бандл в /data/local/tmp/ios-hyper-vm-gsi/")
+            appendLog("Подожди 2 сек пока распакуется встроенная база APK...")
             return
         }
 
+        val sysImg = listOf(
+            File("/data/local/tmp/ios-hyper-vm-gsi/images/system27.apfs"),
+            File(dir, "images/system27.apfs")
+        ).firstOrNull { it.exists() }
+
+        if (sysImg == null) {
+            appendLog("Встроенная база (XNU ядро + UEFI + Ramdisk) готова, но нужен system27.apfs (или скачай IPSW выше и распакуй в images/system27.apfs).")
+            return
+        }
+
+        appendLog("Запуск ${cfg.osTarget.uppercase(Locale.US)} (${cfg.uefiMode.uppercase(Locale.US)} UEFI, MobileGestalt=${cfg.deviceClass})...")
         btnLaunch.isEnabled = false
         bg.execute {
             try {
                 val cmd = "set -a; . '${envFile.absolutePath}'; set +a; sh '${switcher.absolutePath}'"
                 val pb = if (cfg.tempRootEnabled) {
-                    appendLog("Запуск через Temp Root (su -c)...")
                     ProcessBuilder("su", "-c", cmd)
                 } else {
-                    appendLog("Запуск без root (user shell)...")
                     ProcessBuilder("sh", "-c", cmd)
                 }
                 pb.redirectErrorStream(true)
                 val proc = pb.start()
-                proc.inputStream.bufferedReader().forEachLine { line ->
-                    appendLog(line)
-                }
+                proc.inputStream.bufferedReader().forEachLine { line -> appendLog(line) }
                 val code = proc.waitFor()
                 appendLog("Сессия завершена (код $code).")
             } catch (e: Exception) {
-                appendLog("Не удалось запустить (${if (cfg.tempRootEnabled) "проверь su/temproot" else "shell"}): ${e.message}")
+                appendLog("Ошибка запуска: ${e.message}")
             } finally {
                 ui.post { btnLaunch.isEnabled = true }
             }

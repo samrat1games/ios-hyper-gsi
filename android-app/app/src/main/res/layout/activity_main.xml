@@ -265,7 +265,7 @@
             android:layout_width="match_parent"
             android:layout_height="52dp"
             android:layout_marginTop="10dp"
-            android:text="Скачать с серверов (GitHub)"
+            android:text="Скачать IPSW с серверов Apple"
             app:cornerRadius="26dp" />
 
         <com.google.android.material.progressindicator.LinearProgressIndicator
