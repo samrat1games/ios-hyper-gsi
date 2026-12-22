@@ -3,5 +3,5 @@ build/
 app/build/
 local.properties
 app/src/main/assets/base/
-app/src/main/assets/qemu-libs.tar.gz
+app/src/main/assets/qemu-libs.zip
 app/src/main/jniLibs/

@@ -25,6 +25,7 @@ import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipInputStream
 
 class MainActivity : AppCompatActivity() {
 
@@ -202,27 +203,38 @@ class MainActivity : AppCompatActivity() {
         bg.execute {
             try {
                 val outRoot = runtimeDir()
-                val marker = File(outRoot, ".base-v3-extracted")
+                val marker = File(outRoot, ".base-v4-extracted")
                 val kernel = File(outRoot, "boot/mach.development.bcm2837")
                 val qlibsDir = File(filesDir, "qemu-libs")
-                if (marker.exists() && kernel.exists() && qlibsDir.exists()) {
+                if (marker.exists() && kernel.exists() && File(qlibsDir, "libgnutls.so").exists()) {
                     appendLog("Встроенная база готова: QEMU 11.1.4 + gsi-native + XNU 12377 + UEFI (без Termux!)")
                     return@execute
                 }
-                appendLog("Распаковка встроенной базы (QEMU 11.1.4 + XNU + UEFI + Ramdisk)...")
+                appendLog("Распаковка встроенного QEMU 11.1.4 + XNU + UEFI + Ramdisk...")
                 copyAssetDir("base", outRoot)
                 File(outRoot, "bin/test-ios-stage3").takeIf { it.exists() }?.let { src ->
                     src.copyTo(File(filesDir, "test-ios-stage3"), overwrite = true)
                 }
-                // Extract embedded QEMU shared libraries into filesDir/qemu-libs (preserves .so symlinks)
+                // Pure-Kotlin ZipInputStream extraction of QEMU shared libraries (works on every Android!)
                 qlibsDir.mkdirs()
-                val tarTmp = File(filesDir, "qemu-libs.tar.gz")
-                assets.open("qemu-libs.tar.gz").use { inp ->
-                    FileOutputStream(tarTmp).use { out -> inp.copyTo(out) }
+                ZipInputStream(BufferedInputStream(assets.open("qemu-libs.zip"), 65536)).use { zis ->
+                    var entry = zis.nextEntry
+                    val buf = ByteArray(65536)
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val outFile = File(qlibsDir, File(entry.name).name)
+                            FileOutputStream(outFile).use { fos ->
+                                while (true) {
+                                    val n = zis.read(buf)
+                                    if (n <= 0) break
+                                    fos.write(buf, 0, n)
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
                 }
-                ProcessBuilder("tar", "-xzf", tarTmp.absolutePath, "-C", qlibsDir.absolutePath)
-                    .redirectErrorStream(true).start().waitFor()
-                tarTmp.delete()
                 marker.writeText("ok\n")
                 appendLog("Готово! QEMU 11.1.4 + gsi-native + XNU 12377 + UEFI встроены (Termux не нужен).")
             } catch (e: Exception) {
